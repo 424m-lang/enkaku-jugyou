@@ -5,3 +5,6 @@ server/data/
 .env
 *.log
 .DS_Store
+# 共同作業キット
+.kyoudou/tmp/
+.kyoudou/board/data.js

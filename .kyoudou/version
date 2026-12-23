@@ -1,0 +1,11 @@
+# 共同作業キットの版。install.sh がリポジトリに写す（手で書き換えない）
+#   version          … この版の番号（数字をドットでつないだもの。大きいほど新しい）
+#   date             … この版の日付
+#   recommended      … 更新をおすすめする、いちばん新しい版。これより前の版が入っているリポジトリのリーダーに知らせる
+#   recommended_note … おすすめする理由（短く。お知らせに、そのまま出る）
+#   source           … 新しい版を確かめに行く、キットの公開用のリポジトリ
+version=0.3.4
+date=2026-12-23
+recommended=0.3.0
+recommended_note=下書きのプルリクエストをマージしないようにし、Mac の古い bash で止まる問題などを直しました
+source=424m-lang/kyoudou-kit

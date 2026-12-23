@@ -1,0 +1,5 @@
+# 共同作業キット（改行コードをそろえる）
+.kyoudou/bin/* text eol=lf
+.kyoudou/lib/* text eol=lf
+.kyoudou/config text eol=lf
+.kyoudou/*.cmd text eol=crlf

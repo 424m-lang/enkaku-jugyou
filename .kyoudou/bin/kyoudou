@@ -1,0 +1,2797 @@
+#!/usr/bin/env bash
+# ======================================================================
+#  kyoudou — 共同作業キット（kyoudou-kit）のコマンド
+#
+#  AI（Claude Code・Cursor・GitHub Copilot など）がこのコマンドを使って、
+#  作業カード（Issue）・ブランチ・プルリクエストを扱う。
+#  人が直接使ってもよい。使い方: bash .kyoudou/bin/kyoudou help
+#
+#  必要なもの: git と GitHub CLI（gh）。
+#  macOS 標準の bash 3.2 でも動くように、配列や bash 4 以降の機能は使わない。
+# ======================================================================
+set -u
+
+KY_PWD="$(pwd)"
+KY_SELF="${BASH_SOURCE[0]}"
+KY_SELF="${KY_SELF//\\//}"                       # Windows の \ 区切りを / にそろえる
+
+# Windows の PowerShell などが UTF-8 以外（例: cp932）で出力を受け取るときは、出力をその文字コードに変換する。
+# KY_OUTPUT_CP は .kyoudou\kyoudou.cmd が、画面の文字コードを調べて設定する。
+# 画面に直接出すとき（-t 1）は Git Bash が正しく表示するので、変換しない。
+if [ -n "${KY_OUTPUT_CP:-}" ] && [ "$KY_OUTPUT_CP" != "65001" ] && [ -z "${KY_CONVERTED:-}" ] && [ ! -t 1 ] \
+   && [[ "$KY_OUTPUT_CP" =~ ^[0-9]+$ ]] && command -v iconv >/dev/null 2>&1; then
+  export KY_CONVERTED=1
+  "$BASH" "$KY_SELF" "$@" 2>&1 | iconv -c -f UTF-8 -t "CP$KY_OUTPUT_CP"
+  exit "${PIPESTATUS[0]}"
+fi
+KY_BIN_DIR="$(cd "$(dirname "$KY_SELF")" && pwd)"
+KY_DIR="$(cd "$KY_BIN_DIR/.." && pwd)"           # .kyoudou フォルダ
+KY_LIB="$KY_DIR/lib"
+KY_ROOT="$(cd "$KY_DIR/.." && pwd)"              # リポジトリのいちばん上
+KY_CONFIG="$KY_DIR/config"
+# キットの版（.kyoudou/version。install.sh が写す）。版のファイルがなかったころのキットは 0.2.0
+KY_VERSION_FILE="$KY_DIR/version"
+KY_VERSION="$(grep -E '^version=' "$KY_VERSION_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')"
+[ -n "$KY_VERSION" ] || KY_VERSION="0.2.0"
+KY_TMP="$KY_DIR/tmp"
+
+# ラベルの名前
+L_CARD="作業カード"
+L_WAIT="採用待ち"
+L_ADOPT="採用"
+L_HOLD="保留"
+L_DECLINE="見送り"
+L_COMBINED="統合済み"
+L_MEET="会議メモ"
+L_KIT="共同作業キット"   # キットの整備（導入・更新・設定）のプルリクエスト。作業カードにはしない
+
+REPO=""; OWNER=""; NAME=""; ME=""
+
+trap 'rm -f "$KY_TMP"/.ky-$$-* 2>/dev/null' EXIT
+cd "$KY_ROOT" || exit 1
+
+# ---------------------------------------------------------------------
+# 小さな道具
+# ---------------------------------------------------------------------
+say()  { printf '%s\n' "$*"; }
+warn() { printf '⚠ %s\n' "$*" >&2; }
+die()  { printf '✖ %s\n' "$1" >&2; exit "${2:-1}"; }
+
+new_tmp() { mkdir -p "$KY_TMP"; printf '%s/.ky-%s-%s%s' "$KY_TMP" "$$" "$RANDOM" "$RANDOM"; }
+
+# gh を実行し、出力から \r を取り除く（gh の終了コードはそのまま返す）
+ghq() { local out rc; out="$(gh "$@")"; rc=$?; printf '%s' "${out//$'\r'/}"; return $rc; }
+
+# 画面に出すためのパス（Windows では C:\... の形にする）
+disp_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+# JSON / jq の文字列にする（1 行の値だけを想定）
+json_str() {
+  printf '"%s"' "$(printf '%s' "$1" | tr -d '\r\n\t' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# 設定ファイル（.kyoudou/config）の値を読む: cfg キー 既定値
+cfg() {
+  local v=""
+  if [ -f "$KY_CONFIG" ]; then
+    v="$(grep -E "^$1=" "$KY_CONFIG" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')"
+  fi
+  if [ -n "$v" ]; then printf '%s' "$v"; else printf '%s' "${2:-}"; fi
+}
+
+# 設定ファイルの値を書く（ほかの行と順番はそのまま）
+cfg_set() {
+  local tmp; tmp="$(new_tmp)"
+  [ -f "$KY_CONFIG" ] || : > "$KY_CONFIG"
+  awk -v k="$1" -v v="$2" '
+    BEGIN { d = 0 }
+    { sub(/\r$/, "") }
+    index($0, k "=") == 1 { print k "=" v; d = 1; next }
+    { print }
+    END { if (!d) print k "=" v }' "$KY_CONFIG" > "$tmp" && mv "$tmp" "$KY_CONFIG"
+}
+
+# --file で渡された文章を一時ファイルにコピーして、そのパスを返す（- は標準入力）
+read_text_arg() {
+  local src="$1" out
+  out="$(new_tmp)"
+  if [ "$src" = "-" ]; then
+    cat > "$out"
+  else
+    src="${src//\\//}"
+    case "$src" in
+      /*|[A-Za-z]:/*) ;;
+      *) src="$KY_PWD/$src" ;;
+    esac
+    [ -f "$src" ] || die "ファイルが見つかりません: $1"
+    cat "$src" > "$out"
+  fi
+  tr -d '\r' < "$out" > "$out.x" && mv "$out.x" "$out"
+  printf '%s' "$out"
+}
+
+# 文章の中に秘密情報（APIキーなど）らしきものがあれば止める
+check_secret_text() {
+  if grep -Eq '(ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[abpr]-[A-Za-z0-9-]{10,}' "$1"; then
+    die "文章の中に、APIキーや鍵のような秘密情報が含まれているようです。取り除いてから、もう一度実行してください。" 2
+  fi
+}
+
+# "a, b、c" → "a | b | c"
+norm_list() {
+  printf '%s' "$1" \
+    | sed -e 's/、/,/g' -e 's/，/,/g' -e 's/|/,/g' -e 's/　/ /g' \
+    | tr -d '\r\n' \
+    | awk -v RS=',' '{ gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0)) { printf "%s%s", (n++ ? " | " : ""), $0 } }'
+}
+# 2026-12-16 のような日付か
+is_date() { [[ "${1:-}" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]]; }
+
+# 2026-12-16 → 2026年12月16日（水）（曜日はツェラーの公式で求める。macOS の date でも同じに動くように）
+jp_date() {
+  printf '%s\n' "$1" | awk -F- '{
+    y = $1 + 0; m = $2 + 0; d = $3 + 0; yy = y; mm = m
+    if (mm < 3) { mm += 12; yy-- }
+    k = yy % 100; j = int(yy / 100)
+    h = (d + int(13 * (mm + 1) / 5) + k + int(k / 4) + int(j / 4) + 5 * j) % 7
+    split("土 日 月 火 水 木 金", w, " ")
+    printf "%d年%d月%d日（%s）", y, m, d, w[h + 1]
+  }'
+}
+
+# "a, @b、c" → "a | b | c"（GitHub のユーザー名として正しくなければ止める）
+norm_logins() {
+  local rest out="" x
+  rest="$(norm_list "$1")"
+  while [ -n "$rest" ]; do
+    x="${rest%% | *}"
+    if [ "$x" = "$rest" ]; then rest=""; else rest="${rest#* | }"; fi
+    x="${x#@}"
+    [[ "$x" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || die "「$x」は GitHub のユーザー名として正しくありません。"
+    out="${out:+$out | }$x"
+  done
+  printf '%s' "$out"
+}
+
+list_human() { if [ -z "$1" ]; then printf '（未記入）'; else printf '%s' "$1" | sed 's/ | /、/g'; fi; }
+list_code()  { if [ -z "$1" ]; then printf '（未記入）'; else printf '`%s`' "$(printf '%s' "$1" | sed 's/ | /`, `/g')"; fi; }
+
+# ---------------------------------------------------------------------
+# Git / GitHub の情報
+# ---------------------------------------------------------------------
+need_git() {
+  command -v git >/dev/null 2>&1 || die "git が見つかりません。Git をインストールしてください（Windows は Git for Windows）。"
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "ここは Git のリポジトリの中ではありません。"
+}
+
+ky_repo() {
+  local url r
+  url="$(git remote get-url origin 2>/dev/null)" || die "GitHub のリポジトリとつながっていません（origin が未設定）。"
+  r="$(printf '%s' "$url" | sed -E 's#^(https?://([^@/]*@)?github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')"
+  case "$r" in
+    */*) printf '%s' "$r" ;;
+    *) die "origin が GitHub のアドレスではないようです: $url" ;;
+  esac
+}
+
+need_gh() {
+  need_git
+  command -v gh >/dev/null 2>&1 || die "GitHub CLI（gh）が見つかりません。https://cli.github.com/ からインストールしてください。"
+  gh auth status >/dev/null 2>&1 || die "GitHub にログインしていません。ターミナルで『gh auth login』を実行し、画面の案内に従ってご自身でログインしてください。"
+  REPO="$(ky_repo)" || exit 1
+  OWNER="${REPO%%/*}"; NAME="${REPO#*/}"
+}
+
+load_me() {
+  [ -n "$ME" ] || ME="$(gh api user --jq .login 2>/dev/null | tr -d '\r')"
+  [ -n "$ME" ] || die "GitHub のユーザー名を取得できませんでした（ネットにつながっているか確認してください）。"
+}
+
+ky_main() {
+  local m; m="$(cfg main_branch "")"
+  if [ -z "$m" ]; then
+    m="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
+    m="${m#origin/}"
+  fi
+  [ -n "$m" ] || m="main"
+  printf '%s' "$m"
+}
+
+ky_branch() { git branch --show-current 2>/dev/null | tr -d '\r'; }
+
+ky_card_of_branch() {
+  if [[ "${1:-}" =~ ^card-([0-9]+) ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+ky_state() {
+  local d; d="$(git rev-parse --git-dir)/kyoudou"
+  mkdir -p "$d"; printf '%s' "$d"
+}
+
+is_dirty() { [ -n "$(git status --porcelain 2>/dev/null)" ]; }
+
+# ---------------------------------------------------------------------
+# GitHub からのメールを減らす（既定）
+# GitHub は、書き込んだ人・担当の人を、そのカードやプルリクエストの「購読」に入れ、あとの書き込みのたびに
+# メールを送る。キットのお知らせは AI とボードに届くので、キットが書き込んだあとは、自分の購読を外す。
+# メールが欲しい人は `mail on`（このパソコンのこのリポジトリだけ）。
+# 購読を外すには、gh に notifications の権限が要る（gh auth refresh -h github.com -s notifications で一度だけ足す）
+# ---------------------------------------------------------------------
+mail_mode() { local f; f="$(ky_state)/mail"; if [ -f "$f" ]; then tr -d ' \r\n' < "$f"; else printf 'off'; fi; }
+
+# 権限が足りないことを覚えておき、案内は 1 日に 1 回だけ出す
+quiet_noscope() {
+  local f; f="$(ky_state)/quiet-noscope"
+  [ "$(cat "$f" 2>/dev/null)" = "$(date +%Y-%m-%d)" ] && return 0
+  date +%Y-%m-%d > "$f"
+  say "📭 GitHub からのメールを減らすため、gh に「通知」の権限を一度だけ足してください: gh auth refresh -h github.com -s notifications （表示されるコードを、ブラウザで入れて承認します）。足すまでは、自分のカードやプルリクエストに書き込みがあるたびに、GitHub からメールが届きます。"
+}
+
+# $@ = 作業カード・プルリクエスト・会議メモの番号。自分の購読を外す（失敗しても止めない）
+quiet_thread() {
+  local n id out q
+  [ "$(mail_mode)" = "on" ] && return 0
+  [ "$(cat "$(ky_state)/quiet-noscope" 2>/dev/null)" = "$(date +%Y-%m-%d)" ] && return 0
+  for n in "$@"; do
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
+    q='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issueOrPullRequest(number:$n){... on Issue{id} ... on PullRequest{id}}}}'
+    id="$(gh api graphql -f query="$q" -f o="${REPO%%/*}" -f r="${REPO#*/}" -F n="$n" --jq '.data.repository.issueOrPullRequest.id' 2>/dev/null | tr -d '\r')" || continue
+    [ -n "$id" ] || continue
+    out="$(quiet_ids "$id")"
+    [ "$out" = "noscope" ] && { quiet_noscope; return 0; }
+  done
+  return 0
+}
+
+# $@ = GraphQL の id。購読を外す。権限が足りなければ noscope と返す
+quiet_ids() {
+  local id out m='mutation($id:ID!){updateSubscription(input:{subscribableId:$id,state:UNSUBSCRIBED}){subscribable{viewerSubscription}}}'
+  for id in "$@"; do
+    out="$(gh api graphql -f query="$m" -f id="$id" 2>&1)" && continue
+    case "$out" in *INSUFFICIENT_SCOPES*|*notifications*) printf 'noscope'; return 0 ;; esac
+  done
+}
+
+# Web 版のボードで書き込んだものは、Web 版からは購読を外せないので、ここでまとめて外す。
+# 開いている作業カード・会議メモ・プルリクエストのうち、購読しているもの。6 時間に 1 回まで、後ろで動かす
+quiet_sweep() {
+  local f now last
+  [ "$(mail_mode)" = "on" ] && return 0
+  f="$(ky_state)/quiet-sweep"; now="$(date +%s)"; last="$(cat "$f" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  [ $((now - last)) -ge 21600 ] || return 0
+  printf '%s' "$now" > "$f"
+  ( quiet_sweep_now >/dev/null 2>&1 & ) 2>/dev/null
+}
+quiet_sweep_now() {
+  local q ids out
+  q='query($o:String!,$r:String!){repository(owner:$o,name:$r){issues(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{id viewerSubscription labels(first:20){nodes{name}}}} pullRequests(states:OPEN,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{id viewerSubscription}}}}'
+  ids="$(gh api graphql -f query="$q" -f o="${REPO%%/*}" -f r="${REPO#*/}" \
+    --jq "[(.data.repository.issues.nodes[] | select(.viewerSubscription == \"SUBSCRIBED\" and ([.labels.nodes[].name] | index(\"$L_CARD\") or index(\"$L_MEET\")))), (.data.repository.pullRequests.nodes[] | select(.viewerSubscription == \"SUBSCRIBED\"))] | .[].id" 2>/dev/null | tr -d '\r')" || return 0
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  out="$(quiet_ids $ids)"
+  [ "$out" = "noscope" ] && date +%Y-%m-%d > "$(ky_state)/quiet-noscope"
+  return 0
+}
+
+# gh に notifications の権限があるか（gh auth status の表示から読む）
+has_notify_scope() { gh auth status 2>&1 | grep -i 'scopes' | grep -q 'notifications'; }
+
+# 小文字にする（GitHub のユーザー名は、大文字・小文字を区別しない）
+lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+# $1 が、カンマ区切りの名前の一覧 $2 に入っているか（大文字・小文字は区別しない）
+in_logins() {
+  [ -n "$1" ] || return 1
+  case ",$(lc "$2" | tr -d ' ')," in
+    *",$(lc "$1"),"*) return 0 ;;
+  esac
+  return 1
+}
+
+# リーダーかどうか（Web 版・ボードと同じく、大文字・小文字は区別しない）
+is_leader() { in_logins "$1" "$(cfg leader "")"; }
+
+# GitHub の上で、main の .kyoudou/config の「キー=値」を直す（ブランチを切り替えずに済むように）。
+# main に直接書き込めない（保護されている）ときは、ブランチを作ってプルリクエストにする
+set_config_on_github() {
+  local key="$1" val="$2" main="$3" msg="$4" info sha text new b url tmp
+  info="$(gh api "repos/$REPO/contents/.kyoudou/config?ref=$main" --jq '[.sha, .content] | join(" ")' 2>/dev/null | tr -d '\r')" \
+    || die "GitHub の $main にある .kyoudou/config を読めませんでした。"
+  sha="${info%% *}"
+  text="$(printf '%s' "${info#* }" | tr -d '\n' | base64 -d 2>/dev/null | tr -d '\r')"
+  new="$(printf '%s\n' "$text" | awk -v k="$key" -v v="$val" 'BEGIN{d=0} index($0, k "=") == 1 { print k "=" v; d = 1; next } { print } END { if (!d) print k "=" v }')"
+  tmp="$(new_tmp)"
+  # コミットの名前とメールは、GitHub のユーザー名と noreply のアドレスにする
+  # （何も渡さないと、GitHub のプロフィールの名前（本名のことがある）とメールで残るため）
+  # （名前を取れなかったときは何も渡さない。macOS 標準の bash 3.2 では、空の配列が set -u のエラーになるので、配列は使わない）
+  local who; who="$(gh api user --jq '"\(.login) \(.id)+\(.login)@users.noreply.github.com"' 2>/dev/null | tr -d '\r')"
+  set --
+  [ -n "$who" ] && set -- -f "author[name]=${who%% *}" -f "author[email]=${who#* }" -f "committer[name]=${who%% *}" -f "committer[email]=${who#* }"
+  if gh api -X PUT "repos/$REPO/contents/.kyoudou/config" -f message="$msg" -f content="$(printf '%s\n' "$new" | base64 | tr -d '\r\n')" \
+       -f sha="$sha" -f branch="$main" "$@" >/dev/null 2>"$tmp"; then
+    say "✅ $msg（$main の .kyoudou/config を直しました）"
+    if [ "$(ky_branch)" = "$main" ] && ! is_dirty; then git pull -q --ff-only origin "$main" 2>/dev/null || true
+    else say "   このパソコンでは、次に sync したときに反映されます。"; fi
+    return 0
+  fi
+  b="kyoudou-config-$(date +%Y%m%d%H%M%S)"
+  gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$b" -f sha="$(gh api "repos/$REPO/git/ref/heads/$main" --jq .object.sha | tr -d '\r')" >/dev/null 2>&1 \
+    && gh api -X PUT "repos/$REPO/contents/.kyoudou/config" -f message="$msg" -f content="$(printf '%s\n' "$new" | base64 | tr -d '\r\n')" \
+         -f sha="$sha" -f branch="$b" "$@" >/dev/null 2>&1 \
+    && url="$(kit_pr_create "$main" "$b" "$msg" "共同作業キットの設定（.kyoudou/config）を直します。$main に直接書き込めなかったため、プルリクエストにしました（作業カードは作りません）。リーダーが『merge --kit』か、共同作業ボードの「判断待ち」からマージします。")" \
+    || die "設定を直せませんでした: $(head -c 300 "$tmp")"
+  say "📨 $main に直接書き込めなかったため、プルリクエストにしました: ${url##*$'\n'}"
+  say "   これを $main にマージすると、変わります。"
+}
+
+# リーダーを変えられる人: いまのリーダーか、リポジトリの管理者（リーダーがいなくなったときのため）
+can_change_leader() { # $1 = ユーザー名、$2 = いまのリーダー（省略すると、このパソコンの設定）
+  if [ -n "${2:-}" ]; then
+    in_logins "$1" "$2" && return 0
+  else
+    is_leader "$1" && return 0
+  fi
+  [ "$(gh api "repos/$REPO" --jq '.permissions.admin' 2>/dev/null | tr -d '\r')" = "true" ]
+}
+
+# $1 = リーダーの一覧（カンマ区切り）。それぞれ、リポジトリに書き込めるメンバーか
+check_leader_names() {
+  local l p bad=""
+  for l in $(printf '%s' "$1" | tr ',' ' '); do
+    [[ "$l" =~ ^[A-Za-z0-9-]+$ ]] || die "GitHub のユーザー名を指定してください: $l"
+    p="$(gh api "repos/$REPO/collaborators/$l/permission" --jq '.permission' 2>/dev/null | tr -d '\r')"
+    case "$p" in admin|maintain|write) ;; *) bad="$bad $l" ;; esac
+  done
+  [ -z "$bad" ] || die "リーダーにできるのは、このリポジトリのファイルを変えられるメンバー（「見るだけ」でない人）だけです:$(for l in $bad; do printf ' @%s' "$l"; done)（まだメンバーでなければ、先に member add で招待し、承認してもらってください）。"
+}
+
+require_leader() { # $1 = 1 なら確認を飛ばす
+  load_me
+  [ -n "$(cfg leader "")" ] || die "リーダーが設定されていません。リーダーが『setup』を実行してください。"
+  if [ "${1:-0}" != "1" ] && ! is_leader "$ME"; then
+    die "この操作はリーダー（@$(cfg leader "")）だけが行えます。あなたは @$ME です。" 5
+  fi
+}
+
+ensure_identity() {
+  if [ -z "$(git config user.name)" ] || [ -z "$(git config user.email)" ]; then
+    local id
+    load_me
+    id="$(gh api user --jq .id 2>/dev/null | tr -d '\r')"
+    [ -n "$id" ] || die "コミットに使う名前を設定できませんでした。"
+    [ -n "$(git config user.name)" ]  || git config user.name "$ME"
+    [ -n "$(git config user.email)" ] || git config user.email "$id+$ME@users.noreply.github.com"
+    say "（コミットに使う名前を、GitHub のユーザー名「$ME」に設定しました）"
+  fi
+}
+
+ensure_labels() {
+  local have
+  have="$(gh label list -R "$REPO" --limit 300 --json name --jq '.[].name' 2>/dev/null | tr -d '\r')"
+  _mk_label() {
+    printf '%s\n' "$have" | grep -qxF "$1" && return 0
+    gh label create "$1" -R "$REPO" --color "$2" --description "$3" >/dev/null 2>&1 \
+      || warn "ラベル「$1」を作れませんでした。"
+  }
+  _mk_label "$L_CARD"     "0E8A16" "共同作業キットの作業カード"
+  _mk_label "$L_WAIT"     "FBCA04" "リーダーの判断待ち"
+  _mk_label "$L_ADOPT"    "1D76DB" "リーダーが採用した案"
+  _mk_label "$L_HOLD"     "C5DEF5" "いったん保留"
+  _mk_label "$L_DECLINE"  "BFBFBF" "今回は見送り"
+  _mk_label "$L_COMBINED" "D4C5F9" "ほかのカードに統合"
+  _mk_label "$L_MEET"     "5B2D8E" "会議メモ（共同作業キット）"
+  _mk_label "$L_KIT"      "8A63D2" "共同作業キットの導入・更新・設定（作業カードにしない）"
+}
+
+# 共同作業キットの整備のプルリクエストを出す（ラベル「共同作業キット」。ラベルがなければ作り、付けられなければラベルなしで出す）。
+# 出せたら、プルリクエストのアドレスを出す
+kit_pr_create() { # $1 = main  $2 = ブランチ  $3 = 題名  $4 = 説明
+  gh label create "$L_KIT" -R "$REPO" --color "8A63D2" --description "共同作業キットの導入・更新・設定（作業カードにしない）" >/dev/null 2>&1 || true
+  gh pr create -R "$REPO" --base "$1" --head "$2" --title "$3" --body "$4" --label "$L_KIT" 2>/dev/null \
+    || gh pr create -R "$REPO" --base "$1" --head "$2" --title "$3" --body "$4" 2>/dev/null
+}
+
+# キットの更新を、ブランチ kyoudou-kit-日時 にコミットして、プルリクエストにする（作業カードは作らない）。
+# コミットの候補に入っている変更（setup が入れた、キットのファイルだけ）を使う。
+# 終わってもこのブランチに残る（入れたばかりのキットを手元で使え、merge --kit も新しい版で動くように）。マージすると main に戻る
+kit_pr_commit() { # $1 = main
+  local main="$1" b url title changed body
+  b="kyoudou-kit-$(date +%Y%m%d%H%M%S)"
+  changed="$(git diff --cached --name-only | tr -d '\r')"
+  title="共同作業キットを更新（$KY_VERSION）"
+  git switch -q -c "$b" || { warn "ブランチ $b を作れませんでした。"; return 1; }
+  if ! git commit -q -m "$title"; then warn "コミットできませんでした。"; git switch -q "$main"; return 1; fi
+  if ! git push -q -u origin "$b" 2>/dev/null; then
+    warn "ブランチ $b を GitHub に送れませんでした（ネットや権限を確かめてください）。変更は、このパソコンのブランチ $b にあります。つながったら『setup』をもう一度実行してください。"
+    return 1
+  fi
+  body="共同作業キットの整備です（作業カードは作りません）。リーダーが確かめて、マージします（\`merge --kit\` か、共同作業ボードの「判断待ち」から）。
+キットの版: $KY_VERSION（変更のお知らせ: https://github.com/$(kv_get source "$KY_VERSION_FILE" | grep . || printf '424m-lang/kyoudou-kit')/blob/main/CHANGES.md）
+
+変えたファイル:
+$(printf '%s\n' "$changed" | head -40 | sed 's/^/- /')"
+  if ! url="$(kit_pr_create "$main" "$b" "$title" "$body")"; then
+    warn "プルリクエストを出せませんでした。ブランチ $b は GitHub に送ってあります。GitHub の画面から、$main へのプルリクエストを出してください。"
+    return 1
+  fi
+  say "📨 キットの変更を、プルリクエストにしました（作業カードは作りません）: ${url##*$'\n'}"
+  say "   いまは、このブランチ（$b）にいます。リーダーが確かめて、『merge --kit』か、共同作業ボードの「判断待ち」からマージすると、$main に戻ります。"
+  say "   メンバーのパソコンには、マージのあと、次に sync したときに入ります。"
+}
+
+# 作業カードの番号を、引数か今のブランチから決める
+card_arg_or_branch() {
+  local n="${1:-}"
+  n="${n#\#}"
+  if [ -z "$n" ]; then n="$(ky_card_of_branch "$(ky_branch)")"; fi
+  [[ "$n" =~ ^[0-9]+$ ]] || die "どの作業カードか分かりません。番号を指定してください（例: 12）。"
+  printf '%s' "$n"
+}
+
+open_file() {
+  local f="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    start "" "$(cygpath -w "$f")" >/dev/null 2>&1 && return 0
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    open "$f" && return 0
+  elif command -v xdg-open >/dev/null 2>&1; then
+    (xdg-open "$f" >/dev/null 2>&1 &) && return 0
+  fi
+  say "ブラウザで次のファイルを開いてください: $(disp_path "$f")"
+}
+
+# ---------------------------------------------------------------------
+# 状況（status）
+# ---------------------------------------------------------------------
+GQL_STATUS='query($owner:String!,$name:String!,$label:String!){
+  repository(owner:$owner,name:$name){
+    issues(first:100,states:OPEN,labels:[$label],orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title body url createdAt updatedAt
+        author{login} assignees(first:5){nodes{login}} labels(first:20){nodes{name}}
+        comments(last:30){nodes{author{login} body createdAt}} } }
+    pullRequests(first:50,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title url headRefName createdAt author{login} mergeable isDraft
+        closingIssuesReferences(first:5){nodes{number}} files(first:100){nodes{path}} } }
+    merged: pullRequests(first:5,states:MERGED,orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title mergedAt author{login} headRefName } }
+  } }'
+
+status_text() { # $1 = status | overlaps   $2 = 対象のカード番号
+  local mode="${1:-status}" target="${2:-0}" b cur pre
+  b="$(ky_branch)"
+  cur="$(ky_card_of_branch "$b")"; [ -n "$cur" ] || cur="null"
+  load_me
+  pre="def ME: $(json_str "$ME");
+def LEADERS: $(json_str "$(cfg leader "")");
+def PROJECT: $(json_str "$(cfg project_name "$NAME")");
+def BRANCH: $(json_str "$b");
+def MAINB: $(json_str "$(ky_main)");
+def CUR: $cur;
+def MODE: $(json_str "$mode");
+def TARGET: $target;
+def PROTO: $(json_str "$(cfg prototype_before_adopt yes)");"
+  gh api graphql -f query="$GQL_STATUS" -f owner="$OWNER" -f name="$NAME" -f label="$L_CARD" \
+    --jq "$pre
+$(cat "$KY_LIB/common.jq")
+$(cat "$KY_LIB/status.jq")"
+}
+
+cmd_status() {
+  need_gh
+  status_text status || die "メンバーの作業状況を取得できませんでした（ネットにつながっているか確認してください）。"
+  local ku; ku="$(kit_update_text 2>/dev/null)"
+  if [ -n "$ku" ]; then say ""; say "$ku"; fi
+  prep_notes
+  quiet_sweep
+  auto_inbox
+}
+
+# ---------------------------------------------------------------------
+# キットの新しい版のお知らせ（リーダーだけ）
+#   キットの公開用のリポジトリ（.kyoudou/version の source）の最新の版を、12 時間に 1 回まで読みに行き、
+#   更新をおすすめする版（recommended）が、このリポジトリの版より新しければ知らせる。
+#   読んだ結果は .git/kyoudou/kit-latest に置く（共有されない）。読めなければ、何も知らせない
+# ---------------------------------------------------------------------
+kv_get() { # $1 = 項目  $2 = 版のファイル
+  [ -f "${2:-}" ] || return 0
+  grep -E "^$1=" "$2" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r'
+}
+
+# 版の比べ方: 0.3.0 のような、数字をドットでつないだもの。$1 が $2 より前なら成功
+ver_lt() {
+  awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, "."); k = (n > m) ? n : m
+    for (i = 1; i <= k; i++) { p = x[i] + 0; q = y[i] + 0; if (p < q) exit 0; if (p > q) exit 1 }
+    exit 1 }'
+}
+
+# このリポジトリに入っている版。手元のファイルと、GitHub の main のうち、新しいほう（古いブランチにいても、main の版で比べる）
+kit_installed_version() {
+  local v m tmp
+  v="$KY_VERSION"
+  tmp="$(new_tmp)"
+  if git show "origin/$(ky_main):.kyoudou/version" > "$tmp" 2>/dev/null; then
+    m="$(kv_get version "$tmp")"
+    [ -n "$m" ] && ver_lt "$v" "$m" && v="$m"
+  fi
+  rm -f "$tmp"
+  printf '%s' "$v"
+}
+
+# キットの公開用のリポジトリの、最新の版のファイル（読めなければ、何も出さない）
+kit_latest_file() {
+  local f src tmp
+  f="$(ky_state)/kit-latest"
+  if [ -z "$(find "$f" "$f.ng" -mmin -720 2>/dev/null)" ]; then
+    src="$(kv_get source "$KY_VERSION_FILE")"
+    [ -n "$src" ] || src="424m-lang/kyoudou-kit"
+    tmp="$(new_tmp)"
+    if printf '%s' "$src" | grep -qE '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+      && gh api "repos/$src/contents/kit/.kyoudou/version" -H "Accept: application/vnd.github.raw" > "$tmp" 2>/dev/null \
+      && [ -n "$(kv_get version "$tmp")" ]; then
+      mv "$tmp" "$f"; rm -f "$f.ng"
+    else
+      rm -f "$tmp"; : > "$f.ng"   # 読めなかった（非公開・オフラインなど）。12 時間は読み直さない
+    fi
+  fi
+  [ -s "$f" ] && printf '%s' "$f"
+  return 0
+}
+
+# 更新をおすすめする新しい版が出ていれば、「版<TAB>日付<TAB>理由<TAB>入っている版<TAB>公開用のリポジトリ」を出す（リーダーのときだけ）
+#   すでに更新して、キットのプルリクエスト（ブランチ kyoudou-…）が開いていれば出さない
+kit_update_info() {
+  local f rec have n
+  [ -n "$ME" ] || ME="$(gh api user --jq .login 2>/dev/null | tr -d '\r')"
+  [ -n "$ME" ] && is_leader "$ME" || return 0
+  f="$(kit_latest_file)"; [ -n "$f" ] || return 0
+  rec="$(kv_get recommended "$f")"; [ -n "$rec" ] || return 0
+  have="$(kit_installed_version)"
+  ver_lt "$have" "$rec" || return 0
+  n="$(gh pr list -R "$REPO" --state open --limit 50 --json headRefName --jq '[.[] | select(.headRefName | startswith("kyoudou-"))] | length' 2>/dev/null | tr -d '\r')"
+  [ "${n:-0}" = "0" ] || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(kv_get version "$f")" "$(kv_get date "$f")" "$(kv_get recommended_note "$f")" "$have" "$(kv_get source "$f")"
+}
+
+# お知らせの文（人にも AI にも読める形）
+kit_update_text() {
+  local info v d note have src
+  info="$(kit_update_info)"; [ -n "$info" ] || return 0
+  IFS="$(printf '\t')" read -r v d note have src <<KYEOF
+$info
+KYEOF
+  [ -n "$src" ] || src="424m-lang/kyoudou-kit"
+  say "🆕 共同作業キットの新しい版 $v${d:+（$d）}が出ています（このリポジトリは $have）。更新をおすすめします${note:+: $note}"
+  say "   変更のお知らせ: https://github.com/$src/blob/main/CHANGES.md"
+  say "   更新するときは、AI に「共同作業キットを最新版に更新してください」と頼みます（キットの変更は、ラベル「共同作業キット」のプルリクエストになります。メンバーは何もしなくてかまいません）。"
+}
+
+# 共同作業ボード（手元版）に渡す形。なければ null
+kit_update_json() {
+  local info v d note have src
+  info="$(kit_update_info 2>/dev/null)"
+  if [ -z "$info" ]; then printf 'null'; return 0; fi
+  IFS="$(printf '\t')" read -r v d note have src <<KYEOF
+$info
+KYEOF
+  printf '{"version": %s, "date": %s, "note": %s, "have": %s, "source": %s}' "$(json_str "$v")" "$(json_str "$d")" "$(json_str "$note")" "$(json_str "$have")" "$(json_str "${src:-424m-lang/kyoudou-kit}")"
+}
+
+# ---------------------------------------------------------------------
+# お知らせ箱（inbox）: 前回の確認から増えた「自分に関係すること」
+#   ・自分の作業カードと作業範囲が重なる、新しい作業カード／作業範囲が変わった作業カード
+#   ・自分の作業カードへの、リーダーの判断・お知らせ・コメント
+#   ・ほかの作業カードに書かれた、自分あてのお知らせ
+#   ・main に入った変更のうち、自分の触るファイルに関係するもの
+#   ・自分のプルリクエストのコンフリクト
+# 確認した時刻と、伝えたお知らせの目印は .git/kyoudou/ に置く（共有されない）。
+# ---------------------------------------------------------------------
+GQL_INBOX='query($owner:String!,$name:String!,$label:String!,$since:DateTime!,$cur:Int!,$hasCur:Boolean!){
+  repository(owner:$owner,name:$name){
+    recent: issues(first:50,labels:[$label],filterBy:{since:$since},orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title body state createdAt author{login} assignees(first:5){nodes{login}}
+        comments(last:30){nodes{author{login} body createdAt}} } }
+    active: issues(first:100,states:OPEN,labels:[$label],orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title body state createdAt author{login} assignees(first:5){nodes{login}} } }
+    cur: issue(number:$cur) @include(if:$hasCur){
+      number title body state createdAt author{login} assignees(first:5){nodes{login}} }
+    open: pullRequests(first:50,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title headRefName author{login} mergeable
+        closingIssuesReferences(first:5){nodes{number}} files(first:100){nodes{path}} } }
+    merged: pullRequests(first:20,states:MERGED,orderBy:{field:UPDATED_AT,direction:DESC}){
+      nodes{ number title mergedAt author{login} files(first:100){nodes{path}} } }
+  } }'
+
+# 秒（UNIX 時刻）→ 2026-01-02T03:04:05Z（GNU の date と macOS の date の両方に対応）
+iso_utc() {
+  date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null
+}
+
+# お知らせの本文を出す（なければ何も出さない）。
+#   $1 = 前回の確認から、これだけ（秒）たっていなければ確かめない（0 なら必ず確かめる）
+#   $2 = peek なら、確認したことにしない
+inbox_text() {
+  local throttle="${1:-0}" mode="${2:-}" sd now last since since_iso seen b cur hascur pre out newkeys
+  sd="$(ky_state)"; now="$(date +%s)"
+  last="$(cat "$sd/inbox-checked" 2>/dev/null | tr -d '\r\n')"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  if [ "$throttle" -gt 0 ] && [ $((now - last)) -lt "$throttle" ]; then return 0; fi
+  since="$(cat "$sd/inbox-since" 2>/dev/null | tr -d '\r\n')"; [[ "$since" =~ ^[0-9]+$ ]] || since=$((now - 86400))
+  # 時計のずれに備えて 5 分さかのぼって調べ、同じお知らせは目印（KEYS）で取り除く
+  since_iso="$(iso_utc $((since - 300)))"; [ -n "$since_iso" ] || return 1
+  seen="[$(tail -n 300 "$sd/inbox-keys" 2>/dev/null | tr -d '\r' | awk 'NF { printf "%s\"%s\"", (n++ ? "," : ""), $1 }')]"
+  b="$(ky_branch)"; cur="$(ky_card_of_branch "$b")"
+  if [ -n "$cur" ]; then hascur=true; else cur=0; hascur=false; fi
+  load_me
+  printf '%s\n' "$ME" > "$sd/me"
+  pre="def ME: $(json_str "$ME");
+def LEADERS: $(json_str "$(cfg leader "")");
+def CUR: $(if [ "$hascur" = true ]; then printf '%s' "$cur"; else printf 'null'; fi);
+def SINCE: $(json_str "$since_iso");
+def SEEN: $seen;
+def MAINB: $(json_str "$(ky_main)");"
+  out="$(gh api graphql -f query="$GQL_INBOX" -f owner="$OWNER" -f name="$NAME" -f label="$L_CARD" \
+          -f since="$since_iso" -F cur="$cur" -F hasCur="$hascur" \
+          --jq "$pre
+$(cat "$KY_LIB/common.jq")
+$(cat "$KY_LIB/inbox.jq")" 2>/dev/null)" || return 1
+  out="${out//$'\r'/}"
+  case "$out" in KEYS:*) ;; *) return 1 ;; esac
+  if [ "$mode" != "peek" ]; then
+    printf '%s\n' "$now" > "$sd/inbox-checked"
+    printf '%s\n' "$now" > "$sd/inbox-since"
+    newkeys="$(printf '%s\n' "$out" | head -n 1 | sed 's/^KEYS://')"
+    if [ -n "$newkeys" ]; then
+      printf '%s\n' $newkeys >> "$sd/inbox-keys"
+      tail -n 300 "$sd/inbox-keys" > "$sd/inbox-keys.tmp" 2>/dev/null && mv "$sd/inbox-keys.tmp" "$sd/inbox-keys"
+    fi
+  fi
+  printf '%s\n' "$out" | tail -n +2
+}
+
+# AI に向けた、お知らせを受け取ったときの頼み
+INBOX_ASK="→ いまの作業を続ける前に、このお知らせをユーザーにわかりやすく伝えてください。作業の範囲や進め方に関わるときは、どうするか（相手と相談する・範囲を分ける・そのまま続ける など）をユーザーに決めてもらってください。関係する作業カードは card show 番号 で読めます。"
+
+cmd_inbox() {
+  local peek="" text
+  [ "${1:-}" = "--peek" ] && peek="peek"
+  need_gh
+  text="$(inbox_text 0 "$peek")" || die "お知らせを確かめられませんでした（ネットにつながっているか確認してください）。"
+  if [ -z "$text" ]; then
+    say "📭 新しいお知らせはありません（前回の確認のあとに届いたものはありません）。"
+  else
+    say "📬 新しいお知らせ"
+    say "$text"
+    say ""
+    say "$INBOX_ASK"
+  fi
+}
+
+# ふだんのコマンドの最後に、新しいお知らせがあれば添える（どの AI ツールでも届くように）
+auto_inbox() {
+  local text
+  [ "$(cfg inbox_auto yes)" = "no" ] && return 0
+  # save・sync は git だけで動くので、リポジトリの名前をまだ読んでいない（読めなければ、お知らせは次の機会に）
+  if [ -z "$REPO" ]; then
+    command -v gh >/dev/null 2>&1 || return 0
+    REPO="$(ky_repo 2>/dev/null)" || { REPO=""; return 0; }
+    OWNER="${REPO%%/*}"; NAME="${REPO#*/}"
+  fi
+  text="$(inbox_text 60 2>/dev/null)" || return 0
+  [ -n "$text" ] || return 0
+  say ""
+  say "📬 新しいお知らせがあります:"
+  say "$text"
+  say "$INBOX_ASK"
+  return 0
+}
+
+# ほかの作業カードの担当者（と、その AI）に知らせる
+cmd_notice() {
+  local farg="" about="" targets="" t src n info title owner tmp url sent=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) farg="${2:-}"; shift 2 ;;
+      --about) about="${2:-}"; about="${about#\#}"; shift 2 ;;
+      -*) die "わからない指定です: $1" ;;
+      *) t="${1#\#}"; [[ "$t" =~ ^[0-9]+$ ]] || die "作業カードの番号を指定してください（例: notice 12 --file -）。"
+         targets="$targets $t"; shift ;;
+    esac
+  done
+  [ -n "$targets" ] || die "知らせる作業カードの番号を指定してください（例: notice 12 --file -）。"
+  [ -n "$farg" ] || die "--file でお知らせの文章を渡してください（bash なら --file - とヒアドキュメントでも可）。"
+  [ -z "$about" ] || [[ "$about" =~ ^[0-9]+$ ]] || die "--about には作業カードの番号を指定してください。"
+  need_gh; load_me
+  src="$(read_text_arg "$farg")" || exit 1
+  [ -s "$src" ] || die "お知らせの文章が空です。"
+  check_secret_text "$src"
+  for n in $targets; do
+    info="$(ghq issue view "$n" -R "$REPO" --json title,assignees,author \
+            --jq '[.title, ((.assignees[0].login) // .author.login // "")] | join("\t")' 2>/dev/null)" \
+      || { warn "作業カード #$n が見つかりません。"; continue; }
+    IFS="$(printf '\t')" read -r title owner <<EOF
+$info
+EOF
+    tmp="$(new_tmp)"
+    {
+      printf '<!-- kyoudou:notice -->\n#### 📣 @%s からのお知らせ\n\n' "$ME"
+      [ -n "$about" ] && [ "$about" != "$n" ] && printf '関係する作業カード: #%s\n\n' "$about"
+      cat "$src"
+      if [ -n "$owner" ] && [ "$owner" != "$ME" ]; then
+        # あて先は `@名前` の形で書く（GitHub のメールにしない。AI とボードには、この名前で届く）
+        printf '\n\n<sub>あて先: `@%s`（作業カード #%s の担当） ・ 送り元: %s</sub>\n' "$owner" "$n" "${KY_TOOL:-kyoudou}"
+      else
+        printf '\n\n<sub>送り元: %s</sub>\n' "${KY_TOOL:-kyoudou}"
+      fi
+    } > "$tmp"
+    url="$(ghq issue comment "$n" -R "$REPO" --body-file "$tmp")" || { warn "作業カード #$n に書き込めませんでした。"; continue; }
+    sent="$sent #$n"
+    quiet_thread "$n"
+    say "📣 作業カード #$n「$title」の担当 @${owner:-?} に知らせました: ${url##*$'\n'}"
+  done
+  [ -n "$sent" ] || die "どの作業カードにも知らせられませんでした。"
+  say "   相手が AI と作業中なら、AI にも届きます（Claude Code は自動、ほかの AI はコマンドを使ったとき）。"
+}
+
+# ---------------------------------------------------------------------
+# 作業カード（Issue）
+# ---------------------------------------------------------------------
+# 前後の空行を取り除く（直すたびに空行が増えないように）
+trim_blank_lines() {
+  awk '{ l[++n] = $0 }
+       END { s = 1; while (s <= n && l[s] ~ /^[[:space:]]*$/) s++
+             while (n >= s && l[n] ~ /^[[:space:]]*$/) n--
+             for (i = s; i <= n; i++) print l[i] }' "$1"
+}
+
+build_card_body() { # $1=範囲(正規化済み) $2=ファイル(正規化済み) $3=本文ファイル $4=期限(なくてよい) $5=会議メモの番号(なくてよい)
+  printf '<!-- kyoudou:card v1 -->\n<!-- kyoudou:areas %s -->\n<!-- kyoudou:files %s -->\n' "$1" "$2"
+  if [ -n "${4:-}" ]; then printf '<!-- kyoudou:due %s -->\n' "$4"; fi
+  if [ -n "${5:-}" ]; then printf '<!-- kyoudou:from-meeting %s -->\n' "$5"; fi
+  printf '\n'
+  if [ -n "${3:-}" ] && [ -s "$3" ]; then trim_blank_lines "$3"; fi
+  if [ -n "${4:-}" ]; then printf '\n### 期限\n%s\n' "$(jp_date "$4")"; fi
+  printf '\n<!-- kyoudou:scope -->\n### 作業範囲\n'
+  printf -- '- 画面・機能: %s\n' "$(list_human "$1")"
+  printf -- '- ファイル（予定）: %s\n' "$(list_code "$2")"
+  printf '\n---\n<sub>🤖 共同作業キットで作成されたカードです</sub>\n'
+}
+
+cmd_card_new() {
+  local title="" areas="" files="" bodyarg="" start=1 bf="" tmp url num due=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --areas) areas="${2:-}"; shift 2 ;;
+      --files) files="${2:-}"; shift 2 ;;
+      --due) due="${2:-}"; shift 2 ;;
+      --file|--body-file) bodyarg="${2:-}"; shift 2 ;;
+      --no-start) start=0; shift ;;
+      *) die "わからない指定です: $1" ;;
+    esac
+  done
+  [ -n "$title" ] || die "--title（カードの題名）を指定してください。"
+  [ -z "$due" ] || is_date "$due" || die "--due（期限）は 2026-12-20 の形で指定してください。"
+  need_gh
+  if [ -n "$bodyarg" ]; then bf="$(read_text_arg "$bodyarg")" || exit 1; fi
+  areas="$(norm_list "$areas")"; files="$(norm_list "$files")"
+  tmp="$(new_tmp)"
+  build_card_body "$areas" "$files" "$bf" "$due" > "$tmp"
+  check_secret_text "$tmp"
+  ensure_labels
+  url="$(ghq issue create -R "$REPO" --title "$title" --body-file "$tmp" \
+          --label "$L_CARD" --label "$L_WAIT" --assignee @me)" \
+    || die "作業カードを作れませんでした。"
+  url="${url##*$'\n'}"
+  num="${url##*/}"
+  quiet_thread "$num"
+  say "✅ 作業カード（Issue）#$num「$title」を作りました: $url"
+  say "   リーダーが採用するかどうかを決めます（いまは「採用待ち」）。"
+  status_text overlaps "$num" 2>/dev/null || true
+  if [ "$start" -eq 1 ]; then
+    say ""
+    cmd_start "$num"
+  fi
+}
+
+cmd_card_show() {
+  local n; n="$(card_arg_or_branch "${1:-}")" || exit 1
+  need_gh
+  gh issue view "$n" -R "$REPO" \
+    --json number,title,state,stateReason,labels,author,assignees,body,comments,url,createdAt \
+    --jq "$(cat "$KY_LIB/show.jq")" || die "作業カード #$n を読み込めませんでした。"
+}
+
+# 本文から、キットが組み立て直す部分（印のコメントと「### 期限」の見出し）を取り除く
+strip_card_extras() {
+  awk '/^<!-- kyoudou:(card|areas|files|due|from-meeting)[ >]/ { next }
+       /^### 期限[[:space:]]*$/ { skip = 1; next }
+       skip && /^#/ { skip = 0 }
+       skip { next }
+       { print }' "$1"
+}
+
+# ---------------------------------------------------------------------
+# 作業カードの作業者（GitHub の Assignees）。いっしょに作業する人。save のコミットに Co-authored-by で入る
+# ---------------------------------------------------------------------
+# 作業者の一覧を、状態のフォルダに控える（ネットにつながらないときは、控えを使う）
+workers_refresh() {
+  local n="$1" sd list
+  sd="$(ky_state)"
+  list="$(ghq issue view "$n" -R "$REPO" --json assignees --jq '[.assignees[].login] | join(" ")' 2>/dev/null)" || return 1
+  printf '%s\n' "$list" > "$sd/workers-$n"
+  printf '%s' "$list"
+}
+workers_of() {
+  local n="$1" sd
+  sd="$(ky_state)"
+  workers_refresh "$n" 2>/dev/null && return 0
+  [ -f "$sd/workers-$n" ] && tr -d '\r\n' < "$sd/workers-$n"
+  return 0
+}
+# GitHub のユーザーの、コミットに使うメールアドレス（ID+ユーザー名@users.noreply.github.com）
+noreply_of() {
+  local who="$1" sd id
+  sd="$(ky_state)"
+  id=""; [ -f "$sd/uid-$who" ] && id="$(tr -d '\r\n' < "$sd/uid-$who")"
+  if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+    id="$(gh api "users/$who" --jq .id 2>/dev/null | tr -d '\r\n')"
+    [[ "$id" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$id" > "$sd/uid-$who"
+  fi
+  printf '%s+%s@users.noreply.github.com' "$id" "$who"
+}
+
+cmd_card_workers() {
+  local n="" add="" remove="" a list w bad=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --add) add="$add,${2:-}"; shift 2 ;;
+      --remove) remove="$remove,${2:-}"; shift 2 ;;
+      --join) add="$add,@me"; shift ;;
+      -*) die "わからない指定です: $1" ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  n="${n#\#}"
+  [ -n "$n" ] || n="$(ky_card)"
+  [[ "$n" =~ ^[0-9]+$ ]] || die "作業カードの番号を指定してください（例: card workers 12 --add 424m-lang）。"
+  need_gh; load_me
+  for a in $(printf '%s' "$add" | tr ', ' '\n\n'); do
+    a="${a#@}"; [ "$a" = "me" ] && a="$ME"
+    [[ "$a" =~ ^[A-Za-z0-9-]+$ ]] || die "GitHub のユーザー名を指定してください: $a"
+    ghq issue edit "$n" -R "$REPO" --add-assignee "$a" >/dev/null 2>&1 || bad="$bad @$a"
+  done
+  for a in $(printf '%s' "$remove" | tr ', ' '\n\n'); do
+    a="${a#@}"; [ "$a" = "me" ] && a="$ME"
+    [[ "$a" =~ ^[A-Za-z0-9-]+$ ]] || die "GitHub のユーザー名を指定してください: $a"
+    ghq issue edit "$n" -R "$REPO" --remove-assignee "$a" >/dev/null 2>&1 || bad="$bad @$a"
+  done
+  list="$(workers_refresh "$n")" || die "作業カード #$n が見つかりません。"
+  quiet_thread "$n"
+  [ -z "$bad" ] || warn "作業者を変えられなかった人がいます:$bad（リポジトリのメンバーか、ユーザー名が正しいかを確かめてください）"
+  if [ -n "$list" ]; then
+    say "👥 作業カード #$n の作業者: $(for w in $list; do printf '@%s ' "$w"; done)"
+    say "   kyoudou save でコミットするとき、自分以外の作業者を、共同作業者（Co-authored-by）として入れます。"
+  else
+    say "作業カード #$n には、まだ作業者がいません。"
+  fi
+}
+
+# いまのブランチ（card-番号）の作業カードの番号
+ky_card() {
+  local b; b="$(ky_branch)"
+  [[ "$b" =~ ^card-([0-9]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# 作業範囲の外の変更（予定のファイルと、実際に変えたファイルを比べる）
+#   予定のファイルの決まりは、重なりの判定（common.jq の fover）と同じ:
+#   ワイルドカードより前の部分のフォルダの中なら、作業範囲の中とみなす。
+# ---------------------------------------------------------------------
+# 標準入力のファイル（1 行に 1 つ）のうち、作業範囲の外のものを出す。$1=予定のファイル（" | " 区切り）
+# 予定のファイルが 1 つもなければ、すべてを外として出す
+scope_outside() {
+  # 予定は ENVIRON で渡す（-v だと、Windows のパスの \ が消えるため）
+  KY_PLAN="$1" awk '
+    function base(p,   k) {
+      gsub(/\\/, "/", p); sub(/^[ \t]+/, "", p); sub(/[ \t]+$/, "", p); sub(/^\.\//, "", p)
+      k = index(p, "*"); if (k) p = substr(p, 1, k - 1)
+      sub(/\/+$/, "", p); return tolower(p)
+    }
+    BEGIN {
+      n = split(ENVIRON["KY_PLAN"], a, "|"); m = 0; all = 0
+      for (i = 1; i <= n; i++) {
+        t = a[i]; gsub(/^[ \t]+|[ \t]+$/, "", t); if (t == "") continue
+        b = base(t); if (b == "") all = 1; else B[++m] = b
+      }
+    }
+    {
+      f = $0; sub(/\r$/, "", f); if (f == "" || all) next
+      lf = tolower(f); ok = 0
+      for (i = 1; i <= m; i++) if (lf == B[i] || index(lf, B[i] "/") == 1) { ok = 1; break }
+      if (!ok) print f
+    }'
+}
+
+# このブランチで変えたファイル（main から分かれたところからの違い。sync で受け取った main の変更は入らない）
+branch_changed_files() {
+  local main base
+  main="$(ky_main)"
+  base="$(git merge-base "origin/$main" HEAD 2>/dev/null || git merge-base "$main" HEAD 2>/dev/null)" || return 0
+  git diff --name-only "$base" HEAD 2>/dev/null | tr -d '\r'
+}
+
+# 作業カードの本文の目印（kyoudou:areas など）の値。読めなければ失敗を返す
+card_marker() { # $1=番号 $2=目印の名前
+  ghq issue view "$1" -R "$REPO" --json body \
+    --jq "(.body // \"\") as \$b | ([ \$b | capture(\"<!-- kyoudou:$2 (?<v>[^\\\\n]*?) -->\") | .v ] | first) // \"\"" 2>/dev/null
+}
+
+# 作業範囲の外のファイルを変えていたら知らせる（止めはしない）。$1=作業カードの番号
+scope_report() {
+  local n="$1" plan out cnt list
+  [ -n "$n" ] && command -v gh >/dev/null 2>&1 || return 0
+  plan="$(card_marker "$n" files)" || return 0
+  out="$(branch_changed_files | scope_outside "$plan")"
+  [ -n "$out" ] || return 0
+  cnt="$(printf '%s\n' "$out" | grep -c .)"
+  list="$(printf '%s\n' "$out" | head -n 8 | awk 'NF { printf "%s%s", (NR > 1 ? ", " : ""), $0 }')"
+  [ "$cnt" -gt 8 ] && list="$list ほか $((cnt - 8)) 件"
+  say ""
+  if [ -z "$(printf '%s' "$plan" | tr -d ' |')" ]; then
+    say "📐 作業カード #$n の作業範囲（触るファイル）が、まだ書かれていません。"
+    say "   コードを見て書いてください: card edit $n --areas \"画面や機能\" --files \"ファイルやフォルダ\""
+  else
+    say "📐 作業範囲の外のファイルを変えています（$cnt 件）: $list"
+    say "   作業を続ける前に、このことをユーザーに伝えて、次のどちらにするかを決めてもらってください。"
+    say "   ・作業範囲を広げる: card edit $n --areas \"…\" --files \"…\" --reason \"なぜ広げるか（ふつうの言葉で一言）\""
+    say "   ・別の作業カードに分ける: この変更を元に戻して、新しい作業カードで作業する"
+    say "   作業範囲を広げると、作業範囲が重なる人に知らせが届き、リーダーにも理由が見えます。"
+    say "   広げないままだと、リーダーには「作業範囲に書かれていない変更があります」と表示され、自動マージもされません。"
+  fi
+}
+
+cmd_card_edit() {
+  local n="" title="" areas="__keep__" files="__keep__" due="__keep__" bodyarg="" reason="" bf cur tmp note fm pareas pfiles
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --reason) reason="${2:-}"; shift 2 ;;
+      --areas) areas="${2:-}"; shift 2 ;;
+      --files) files="${2:-}"; shift 2 ;;
+      --due) due="${2:-}"; shift 2 ;;
+      --file|--body-file) bodyarg="${2:-}"; shift 2 ;;
+      -*) die "わからない指定です: $1" ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  n="$(card_arg_or_branch "$n")" || exit 1
+  need_gh
+  cur="$(new_tmp)"
+  gh issue view "$n" -R "$REPO" --json body --jq .body > "$cur" || die "作業カード #$n を読み込めませんでした。"
+  tr -d '\r' < "$cur" > "$cur.x" && mv "$cur.x" "$cur"
+  # 直す前の作業範囲（ボードと review が、採用したときと比べるのに使う）
+  pareas="$(sed -n 's/^<!-- kyoudou:areas \(.*\) -->$/\1/p' "$cur" | head -n 1)"
+  pfiles="$(sed -n 's/^<!-- kyoudou:files \(.*\) -->$/\1/p' "$cur" | head -n 1)"
+  # 理由は 1 行にし、目印を壊す文字を取り除く
+  reason="$(printf '%s' "$reason" | tr '\r\n' '  ' | sed 's/<!--//g; s/-->//g; s/^ *//; s/ *$//')"
+  if [ "$areas" = "__keep__" ]; then areas="$(sed -n 's/^<!-- kyoudou:areas \(.*\) -->$/\1/p' "$cur" | head -n 1)"; else areas="$(norm_list "$areas")"; fi
+  if [ "$files" = "__keep__" ]; then files="$(sed -n 's/^<!-- kyoudou:files \(.*\) -->$/\1/p' "$cur" | head -n 1)"; else files="$(norm_list "$files")"; fi
+  case "$due" in
+    __keep__) due="$(sed -n 's/^<!-- kyoudou:due \(.*\) -->$/\1/p' "$cur" | head -n 1)" ;;
+    ""|なし|none) due="" ;;
+    *) is_date "$due" || die "--due（期限）は 2026-12-20 の形で指定してください（期限をなくすときは --due なし）。" ;;
+  esac
+  fm="$(sed -n 's/^<!-- kyoudou:from-meeting \([^ ]*\) -->$/\1/p' "$cur" | head -n 1)"
+  bf="$(new_tmp)"
+  if [ -n "$bodyarg" ]; then
+    strip_card_extras "$(read_text_arg "$bodyarg")" > "$bf" || exit 1
+  else
+    awk '/<!-- kyoudou:scope -->/ { exit } { print }' "$cur" > "$bf.x"
+    strip_card_extras "$bf.x" > "$bf"
+    rm -f "$bf.x"
+  fi
+  tmp="$(new_tmp)"
+  build_card_body "$areas" "$files" "$bf" "$due" "$fm" > "$tmp"
+  check_secret_text "$tmp"
+  if [ -n "$title" ]; then
+    gh issue edit "$n" -R "$REPO" --title "$title" --body-file "$tmp" >/dev/null || die "作業カード #$n を更新できませんでした。"
+  else
+    gh issue edit "$n" -R "$REPO" --body-file "$tmp" >/dev/null || die "作業カード #$n を更新できませんでした。"
+  fi
+  note="$(new_tmp)"
+  {
+    printf '<!-- kyoudou:edit -->\n<!-- kyoudou:prev-areas %s -->\n<!-- kyoudou:prev-files %s -->\n' "$pareas" "$pfiles"
+    if [ -n "$reason" ]; then printf '<!-- kyoudou:reason %s -->\n' "$reason"; fi
+    printf '#### ✏️ 作業カードの内容を更新しました\n\n'
+    printf -- '- 画面・機能: %s\n' "$(list_human "$areas")"
+    printf -- '- ファイル（予定）: %s\n' "$(list_code "$files")"
+    if [ -n "$due" ]; then printf -- '- 期限: %s\n' "$(jp_date "$due")"; fi
+    if [ -n "$reason" ]; then printf -- '- 理由: %s\n' "$reason"; fi
+  } > "$note"
+  check_secret_text "$note"
+  gh issue comment "$n" -R "$REPO" --body-file "$note" >/dev/null 2>&1 || true
+  quiet_thread "$n"
+  say "✏️ 作業カード #$n を更新しました。"
+  status_text overlaps "$n" 2>/dev/null || true
+  # 自動マージの設定で、このカードのプルリクエストが開いていれば、作業範囲を直したあとの形で、もう一度確かめてもらう
+  # （作業範囲の外の変更で止まっていたときのため。kyoudou-auto-merge.yml は手で動かすと、開いているものを全部確かめる）
+  if [ "$(cfg auto_merge off)" = "adopted" ] && [ -n "$(gh pr list -R "$REPO" --head "card-$n" --state open --json number --jq '.[0].number // empty' 2>/dev/null | tr -d '\r')" ]; then
+    if gh workflow run kyoudou-auto-merge.yml -R "$REPO" >/dev/null 2>&1; then
+      say "   自動マージの確認を、もう一度動かしました（作業範囲の外の変更がなくなっていれば、マージされます）。"
+    else
+      say "   自動マージの確認を動かせませんでした。次に send で送ったときか、リーダーが確かめたときにマージされます。"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------
+# ブランチ
+# ---------------------------------------------------------------------
+cmd_start() {
+  local n="" force=0 info t st lb ar fl b main base sd us
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  n="${n#\#}"
+  [[ "$n" =~ ^[0-9]+$ ]] || die "作業カードの番号を指定してください（例: start 12）。"
+  need_gh
+  # 区切りは、空の欄があってもずれない文字（\037）にする（作業範囲は空のことがある）
+  us="$(printf '\037')"
+  info="$(ghq issue view "$n" -R "$REPO" --json title,state,labels,body \
+          --jq '(.body // "") as $b
+                | def mk($k): ([ $b | capture("<!-- kyoudou:" + $k + " (?<v>[^\\n]*?) -->") | .v ] | first) // "";
+                [.title, .state, ([.labels[].name] | join(",")), mk("areas"), mk("files")] | join("\u001f")' 2>/dev/null)" \
+    || die "作業カード #$n が見つかりません。"
+  IFS="$us" read -r t st lb ar fl <<EOF
+$info
+EOF
+  [ "$st" = "OPEN" ] || die "作業カード #$n「$t」は閉じられています（完了・見送り・統合のどれか）。"
+  case ",$lb," in *",$L_CARD,"*) ;; *) warn "#$n には「$L_CARD」のラベルが付いていません。" ;; esac
+  if [ "$(cfg prototype_before_adopt yes)" = "no" ] && [ "$force" -eq 0 ]; then
+    case ",$lb," in
+      *",$L_ADOPT,"*) ;;
+      *) die "作業カード #$n はまだリーダーに採用されていません。このリポジトリでは、採用されるまで実装を始めないルールです。" 4 ;;
+    esac
+  fi
+  b="card-$n"; main="$(ky_main)"
+  git fetch -q origin 2>/dev/null || warn "GitHub から最新の情報を受け取れませんでした（オフライン？）。"
+  if [ "$(ky_branch)" = "$b" ]; then
+    say "すでにブランチ $b にいます。"
+  elif git show-ref --verify --quiet "refs/heads/$b"; then
+    is_dirty && die "コミットしていない変更があります。先に save でコミットしてから切り替えてください。"
+    git switch -q "$b" || die "ブランチ $b に切り替えられませんでした。"
+  elif git show-ref --verify --quiet "refs/remotes/origin/$b"; then
+    is_dirty && die "コミットしていない変更があります。先に save でコミットしてから切り替えてください。"
+    git switch -q -c "$b" --track "origin/$b" || die "ブランチ $b を用意できませんでした。"
+  else
+    base="$main"
+    git show-ref --verify --quiet "refs/remotes/origin/$main" && base="origin/$main"
+    git switch -q --no-track -c "$b" "$base" \
+      || die "ブランチ $b を作れませんでした。コミットしていない変更が、最新の $main とコンフリクトしている可能性があります。"
+  fi
+  sd="$(ky_state)"
+  workers_refresh "$n" >/dev/null 2>&1 || true
+  [ -f "$sd/lastlog-$n" ] || date +%s > "$sd/lastlog-$n"
+  [ -f "$sd/lastlog-commit-$n" ] || git rev-parse HEAD > "$sd/lastlog-commit-$n" 2>/dev/null
+  say "▶ 作業カード #$n「$t」の作業を始めます。ブランチ: $b"
+  case ",$lb," in
+    *",$L_ADOPT,"*) ;;
+    *) say "  ※ このカードはまだリーダーの採用前です。試作として進めてください。" ;;
+  esac
+  # 作業範囲（触る画面・機能とファイル）は、作業を始めるときに AI がコードを見て書く・確かめる
+  # （Web 版から出したカードは、作業範囲が空のまま届く）
+  if [ -z "$ar" ] || [ -z "$fl" ]; then
+    say "📝 作業範囲（触る画面・機能とファイル）が、まだ書かれていません。"
+    say "   実装の前に、コードを見て書いてください: card edit $n --areas \"画面や機能\" --files \"ファイルやフォルダ\""
+    say "   画面・機能の名前は、status に出ているほかのカードの名前にそろえます。書いた内容は、ユーザーに伝えてください。"
+  else
+    say "📝 作業範囲: 画面・機能 $(list_human "$ar") ／ ファイル $(list_code "$fl")"
+    say "   実装の前に、コードと見比べてください。違っていれば card edit $n で直し、ユーザーに伝えます。"
+  fi
+  quiet_thread "$n"
+  prep_notes
+}
+
+cmd_save() {
+  local msg="" mfarg="" mf="" force=0 b main staged secrets big f size left cmf n w em co=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m|--message) msg="${2:-}"; shift 2 ;;
+      --file|-F) mfarg="${2:-}"; shift 2 ;;
+      --force) force=1; shift ;;
+      *) die "わからない指定です: $1（メッセージは -m \"…\" で渡します）" ;;
+    esac
+  done
+  [ -n "$msg" ] || [ -n "$mfarg" ] || die "コミットのメッセージを -m \"何をしたか\" で指定してください。"
+  need_git
+  b="$(ky_branch)"; main="$(ky_main)"
+  [ -n "$b" ] || die "いまのブランチが分かりません。"
+  [ "$b" != "$main" ] || die "$main には直接コミットできません。先に作業カードを作って、ブランチに移ってください。"
+  if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+    # コンフリクトマーカー（<<<<<<< ======= >>>>>>>）が残っているファイルがあれば止める
+    left=""
+    while IFS= read -r f; do
+      [ -n "$f" ] && [ -f "$f" ] || continue
+      grep -Eq '^(<<<<<<<|>>>>>>>)( |$)|^=======$' "$f" && left="$left $f"
+    done <<EOF
+$(git diff --name-only --diff-filter=U | tr -d '\r')
+EOF
+    [ -z "$left" ] || die "まだ解消していない、コンフリクトマーカーが残っているファイルがあります:$left"
+  fi
+  ensure_identity
+  git add -A
+  staged="$(git diff --cached --name-only --diff-filter=AM | tr -d '\r')"
+  if [ -z "$(git diff --cached --name-only)" ]; then say "コミットする変更はありません。"; return 0; fi
+  secrets="$(printf '%s\n' "$staged" \
+    | grep -Ei '(^|/)(\.env(\..*)?|[^/]*\.pem|[^/]*\.p12|[^/]*\.key|id_rsa[^/]*|[^/]*credentials[^/]*\.json|[^/]*secret[^/]*|[^/]*service[-_]?account[^/]*\.json)$' \
+    | grep -Eiv '\.env\.(example|sample|template)$' || true)"
+  if [ -n "$secrets" ] && [ "$force" -eq 0 ]; then
+    git reset -q
+    die "秘密情報らしいファイルが含まれていたため、コミットを止めました:
+$secrets
+これらのファイルを .gitignore に書き足してください。秘密情報でないことが確かなら --force を付けるとコミットできます。" 2
+  fi
+  big=""
+  while IFS= read -r f; do
+    [ -n "$f" ] && [ -f "$f" ] || continue
+    size="$(wc -c < "$f" | tr -d ' ')"
+    [ "$size" -gt 52428800 ] && big="$big
+$f"
+  done <<EOF
+$staged
+EOF
+  if [ -n "$big" ] && [ "$force" -eq 0 ]; then
+    git reset -q
+    die "50MB を超える大きなファイルがあるため、コミットを止めました:$big
+GitHub に置けないことがあります。必要なら共有ドライブなど別の場所に置いてください。" 2
+  fi
+  cmf="$(new_tmp)"
+  if [ -n "$mfarg" ]; then
+    mf="$(read_text_arg "$mfarg")" || exit 1
+    cat "$mf" > "$cmf"
+  else
+    printf '%s\n' "$msg" > "$cmf"
+  fi
+  # 作業カードに、自分のほかにも作業者がいれば、共同作業者（Co-authored-by）として入れる
+  n="$(ky_card)"
+  if [ -n "$n" ] && command -v gh >/dev/null 2>&1; then
+    [ -n "$ME" ] || ME="$(gh api user --jq .login 2>/dev/null | tr -d '\r')"
+    for w in $(workers_of "$n"); do
+      [ -n "$ME" ] && [ "$(printf '%s' "$w" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$ME" | tr 'A-Z' 'a-z')" ] && continue
+      em="$(noreply_of "$w")" || { warn "@$w のコミット用のアドレスを調べられなかったため、共同作業者に入れませんでした。"; continue; }
+      grep -qi "^Co-authored-by: .*<$em>" "$cmf" && continue
+      git interpret-trailers --in-place --trailer "Co-authored-by: $w <$em>" "$cmf" 2>/dev/null && co="$co @$w"
+    done
+  fi
+  git commit -q -F "$cmf" || die "コミットに失敗しました。"
+  say "💾 コミットしました: $(git log -1 --format='%h %s')"
+  [ -z "$co" ] || say "   👥 作業カード #$n の作業者を、共同作業者として入れました:$co"
+  scope_report "$n"
+}
+
+cmd_log() {
+  local n="" farg="" tool="${KY_TOOL:-AI}" src tmp b h url sd
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --file) farg="${2:-}"; shift 2 ;;
+      --tool) tool="${2:-AI}"; shift 2 ;;
+      -*) die "わからない指定です: $1" ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  n="$(card_arg_or_branch "$n")" || exit 1
+  [ -n "$farg" ] || die "--file で記録の本文を渡してください（bash なら --file - とヒアドキュメントでも可）。"
+  need_gh; load_me
+  src="$(read_text_arg "$farg")" || exit 1
+  [ -s "$src" ] || die "記録の本文が空です。"
+  check_secret_text "$src"
+  b="$(ky_branch)"; h="$(git rev-parse --short HEAD 2>/dev/null)"
+  tmp="$(new_tmp)"
+  {
+    printf '<!-- kyoudou:log -->\n#### 🤖 作業記録（AIとの対話の要約）\n\n'
+    cat "$src"
+    printf '\n\n<sub>記録: @%s ・ AI: %s ・ ブランチ: `%s` ・ コミット: `%s`</sub>\n' "$ME" "$tool" "${b:-?}" "${h:-なし}"
+  } > "$tmp"
+  url="$(ghq issue comment "$n" -R "$REPO" --body-file "$tmp")" \
+    || die "作業カード #$n に記録できませんでした。"
+  url="${url##*$'\n'}"
+  quiet_thread "$n"
+  sd="$(ky_state)"
+  date +%s > "$sd/lastlog-$n"
+  git rev-parse HEAD > "$sd/lastlog-commit-$n" 2>/dev/null
+  say "📝 作業カード #$n に作業記録を残しました: $url"
+}
+
+# ---------------------------------------------------------------------
+# プルリクエスト
+# ---------------------------------------------------------------------
+cmd_send() {
+  local title="" farg="" draft="" ready=0 b n main ahead behind existing pn purl src tmp url isdraft nocheck=0 ck cknote="" exd
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --file) farg="${2:-}"; shift 2 ;;
+      --draft) draft="--draft"; shift ;;
+      --ready) ready=1; shift ;;
+      --no-check) nocheck=1; shift ;;
+      *) die "わからない指定です: $1" ;;
+    esac
+  done
+  need_gh
+  b="$(ky_branch)"; n="$(ky_card_of_branch "$b")"; main="$(ky_main)"
+  [ -n "$n" ] || die "作業カードのブランチ（card-番号）にいません。いまは「$b」です。"
+  is_dirty && die "コミットしていない変更があります。先に save でコミットしてください。"
+  # プルリクエストを出す前の確認（setup --check）。見てもらう状態で出すときだけ（下書きは止めない）
+  ck="$(cfg check_command "")"
+  if [ -n "$ck" ] && [ -z "$draft" ]; then
+    exd="$(gh pr list -R "$REPO" --head "$b" --state open --json isDraft --jq '.[0].isDraft // empty' 2>/dev/null | tr -d '\r')"
+    if [ "$exd" != "true" ] || [ "$ready" -eq 1 ]; then
+      if [ "$(cat "$(ky_state)/check-ok" 2>/dev/null)" = "$(git rev-parse 'HEAD^{tree}' 2>/dev/null | tr -d '\r')" ]; then
+        cknote="✅ このリポジトリの確認（\`$ck\`）が、この内容で通りました。"
+      elif [ "$nocheck" -eq 1 ]; then
+        cknote="⚠ このリポジトリの確認（\`$ck\`）を実行せずに出しました。"
+        warn "確認（$ck）を実行せずに出します。"
+      else
+        die "プルリクエストを出す前に、このリポジトリの確認（$ck）を実行してください: check（まだ途中なら send --draft で下書きとして出せます）。"
+      fi
+    fi
+  fi
+  git fetch -q origin 2>/dev/null || warn "GitHub から最新の情報を受け取れませんでした。"
+  ahead="$(git rev-list --count "origin/$main..HEAD" 2>/dev/null || echo 1)"
+  [ "$ahead" != "0" ] || die "$main との違いがまだありません。変更をコミットしてからプッシュしてください。"
+  behind="$(git rev-list --count "HEAD..origin/$main" 2>/dev/null || echo 0)"
+  if [ "$behind" != "0" ]; then
+    warn "$main に、まだ受け取っていない新しい変更が ${behind} 件あります。sync で最新を受け取り、動作を確かめてからプッシュするのがおすすめです。"
+  fi
+  git push -q -u origin "$b" 2>/dev/null || git push -q -u origin "$b" || die "GitHub にプッシュすることができませんでした。"
+  existing="$(gh pr list -R "$REPO" --head "$b" --state open --json number,url --jq '.[0] | select(.) | "\(.number) \(.url)"' | tr -d '\r')"
+  if [ -n "$existing" ]; then
+    pn="${existing%% *}"; purl="${existing#* }"
+    if [ -n "$farg" ]; then
+      src="$(read_text_arg "$farg")" || exit 1
+      check_secret_text "$src"
+      tmp="$(new_tmp)"
+      { printf '<!-- kyoudou:update -->\n#### 🔁 プルリクエストの更新\n\n'; cat "$src"; [ -n "$cknote" ] && printf '\n\n%s\n' "$cknote"; } > "$tmp"
+      gh pr comment "$pn" -R "$REPO" --body-file "$tmp" >/dev/null || warn "更新の説明を書き込めませんでした。"
+    fi
+    quiet_thread "$pn"
+    say "🔁 プルリクエスト #$pn に最新の変更をプッシュしました: $purl"
+    isdraft="$(gh pr view "$pn" -R "$REPO" --json isDraft --jq .isDraft 2>/dev/null | tr -d '\r')"
+    if [ "$isdraft" = "true" ] && [ "$ready" -eq 1 ]; then
+      gh pr ready "$pn" -R "$REPO" >/dev/null 2>&1 || die "下書きを解除できませんでした。"
+      say "✅ 下書きを解除しました。これで見てもらえる状態です。"
+      [ "$(cfg auto_merge off)" = "adopted" ] && say "   作業カードが採用されていれば、コンフリクトがなく確認が通りしだい、自動で $main にマージされます。"
+    elif [ "$isdraft" = "true" ]; then
+      say "   このプルリクエストは下書きのままです。できあがったら send --ready で下書きを解除してください。"
+    fi
+    scope_report "$n"
+    return 0
+  fi
+  [ -n "$farg" ] || die "--file でプルリクエストの説明（何を変えたか・確認のしかた・気になる点）を渡してください。"
+  src="$(read_text_arg "$farg")" || exit 1
+  if [ -z "$title" ]; then
+    title="$(ghq issue view "$n" -R "$REPO" --json title --jq .title 2>/dev/null)" \
+      || die "作業カード #$n が見つかりません。"
+  fi
+  tmp="$(new_tmp)"
+  {
+    cat "$src"
+    [ -n "$cknote" ] && printf '\n\n%s' "$cknote"
+    printf '\n\nCloses #%s\n\n---\n<sub>🤖 共同作業キット ・ 作業カード <sub>Issue</sub> #%s ・ ブランチ: `%s`</sub>\n' "$n" "$n" "$b"
+  } > "$tmp"
+  check_secret_text "$tmp"
+  url="$(ghq pr create -R "$REPO" --base "$main" --head "$b" --title "$title" --body-file "$tmp" $draft)" \
+    || die "プルリクエストを出せませんでした。"
+  url="${url##*$'\n'}"
+  quiet_thread "${url##*/}"
+  say "📨 プルリクエストを出しました: $url"
+  if [ -n "$draft" ]; then
+    say "   下書きとして出しました。できあがったら send --ready で下書きを解除してください。"
+  elif [ "$(cfg auto_merge off)" = "adopted" ]; then
+    say "   作業カードが採用されていれば、コンフリクトがなく確認が通りしだい、自動で $main にマージされます。"
+    say "   マージできなかったときは、作業カードにお知らせが届きます。"
+  else
+    say "   リーダー（@$(cfg leader "?")）が確認して、$main にマージします。"
+  fi
+  scope_report "$n"
+}
+
+cmd_review() {
+  local n="" diff=0 kit=0 pr files pre
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --diff) diff=1; shift ;;
+      --kit) kit=1; shift ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  if [ "$kit" -eq 1 ]; then
+    # 共同作業キットの整備のプルリクエスト（作業カードがないので、作業範囲は見ない）
+    pr="${n#\#}"
+    [[ "$pr" =~ ^[0-9]+$ ]] || die "プルリクエストの番号を指定してください（例: review --kit 12）。"
+    need_gh
+    gh pr view "$pr" -R "$REPO" \
+      --json number,title,body,url,author,additions,deletions,changedFiles,files,mergeable,headRefName,state,isDraft,createdAt \
+      --jq "$(cat "$KY_LIB/review.jq")" || die "プルリクエスト #$pr を読めませんでした。"
+    if [ "$diff" -eq 1 ]; then
+      say ""; say "---- 変更の中身（diff） ----"
+      gh pr diff "$pr" -R "$REPO"
+    fi
+    return 0
+  fi
+  n="$(card_arg_or_branch "$n")" || exit 1
+  need_gh
+  pr="$(gh pr list -R "$REPO" --head "card-$n" --state all --json number --jq '.[0].number // empty' | tr -d '\r')"
+  [ -n "$pr" ] || die "作業カード #$n のプルリクエストはまだありません。"
+  gh pr view "$pr" -R "$REPO" \
+    --json number,title,body,url,author,additions,deletions,changedFiles,files,mergeable,headRefName,state,isDraft,createdAt \
+    --jq "$(cat "$KY_LIB/review.jq")"
+  # 作業範囲の変化（採用のあとで加わったものと理由）と、作業範囲の外で変えたファイル
+  files="$(gh pr view "$pr" -R "$REPO" --json files --jq '[.files[].path]' 2>/dev/null | tr -d '\r')"
+  [ -n "$files" ] || files="[]"
+  load_me
+  pre="def ME: $(json_str "$ME");
+def LEADERS: $(json_str "$(cfg leader "")");
+def NUM: $n;
+def PRFILES: $files;"
+  gh issue view "$n" -R "$REPO" --json body,comments --jq "$pre
+$(cat "$KY_LIB/common.jq")
+$(cat "$KY_LIB/scope.jq")" || warn "作業カード #$n の作業範囲を読めませんでした。"
+  if [ "$diff" -eq 1 ]; then
+    say ""; say "---- 変更の中身（diff） ----"
+    gh pr diff "$pr" -R "$REPO"
+  fi
+}
+
+# ---------------------------------------------------------------------
+# 最新を受け取る（sync）
+# ---------------------------------------------------------------------
+cmd_sync() {
+  local b main conflicts f
+  need_git
+  if [ "${1:-}" = "--abort" ]; then
+    git merge --abort 2>/dev/null && say "↩ マージをやめて、元の状態に戻しました。" || say "途中で止まっているマージはありません。"
+    return 0
+  fi
+  b="$(ky_branch)"; main="$(ky_main)"
+  git fetch -q origin || die "GitHub から最新の情報を受け取れませんでした。"
+  # 共同作業キットの更新のブランチ（kyoudou-…）にいて、そのプルリクエストがもうマージされていたら、main に戻る
+  case "$b" in
+    kyoudou-*)
+      if ! is_dirty && command -v gh >/dev/null 2>&1 && REPO="$(ky_repo 2>/dev/null)" \
+         && [ -n "$(gh pr list -R "$REPO" --head "$b" --state merged --json number --jq '.[0].number // empty' 2>/dev/null | tr -d '\r')" ]; then
+        git switch -q "$main" || die "$main に戻れませんでした。"
+        git branch -D "$b" >/dev/null 2>&1
+        say "↩ 共同作業キットの更新（ブランチ $b）は $main に入っているので、$main に戻りました。"
+        b="$main"
+      fi ;;
+  esac
+  if [ "$b" = "$main" ]; then
+    git merge -q --ff-only "origin/$main" 2>/dev/null \
+      || die "$main の最新を受け取れませんでした。main に、コミットしていない変更や独自のコミットが残っている可能性があります。"
+    say "⬇ $main の最新を受け取りました。"
+    return 0
+  fi
+  is_dirty && die "コミットしていない変更があります。先に save でコミットしてください。"
+  if [ "$(git rev-list --count "HEAD..origin/$main")" = "0" ]; then
+    say "✔ ブランチ $b は、すでに $main の最新を含んでいます。"
+    return 0
+  fi
+  ensure_identity
+  if git merge -q --no-edit "origin/$main" >/dev/null 2>&1; then
+    say "⬇ $main の最新を、ブランチ $b にマージしました。動作に問題がないか確かめてください。"
+    prep_notes
+    return 0
+  fi
+  conflicts="$(git diff --name-only --diff-filter=U | tr -d '\r')"
+  [ -n "$conflicts" ] || die "最新のマージに失敗しました。"
+  say "⚡ コンフリクトが起きました。次のファイルで、あなたの変更と $main の変更が重なっています:"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    say "  - $f （main での最後の変更: $(git log -1 --format='%s・%an' "origin/$main" -- "$f" 2>/dev/null)）"
+  done <<EOF
+$conflicts
+EOF
+  say ""
+  say "AI と一緒に、両方の意図を活かすように直してから『save -m \"コンフリクトを解消\"』でコミットしてください。"
+  say "やめて元に戻したいときは『sync --abort』です。"
+  exit 3
+}
+
+# ---------------------------------------------------------------------
+# リーダーの操作
+# ---------------------------------------------------------------------
+issue_labels() { gh issue view "$1" -R "$REPO" --json labels --jq '[.labels[].name] | join(",")' | tr -d '\r'; }
+
+set_decision_labels() { # $1=番号 $2=付けるラベル ; 判断系のほかのラベルを外す
+  local n="$1" add="$2" cur rm="" l
+  cur="$(issue_labels "$n")"
+  for l in "$L_WAIT" "$L_ADOPT" "$L_HOLD" "$L_DECLINE" "$L_COMBINED"; do
+    [ "$l" = "$add" ] && continue
+    case ",$cur," in *",$l,"*) rm="${rm:+$rm,}$l" ;; esac
+  done
+  if [ -n "$rm" ]; then
+    gh issue edit "$n" -R "$REPO" --add-label "$add" --remove-label "$rm" >/dev/null || die "ラベルを変更できませんでした。"
+  else
+    gh issue edit "$n" -R "$REPO" --add-label "$add" >/dev/null || die "ラベルを変更できませんでした。"
+  fi
+}
+
+cmd_decide() {
+  local n="" act="" into="" farg="" force=0 src="" tmp head st label tmp2
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --into) into="${2:-}"; into="${into#\#}"; shift 2 ;;
+      --file) farg="${2:-}"; shift 2 ;;
+      --force) force=1; shift ;;
+      -*) die "わからない指定です: $1" ;;
+      *) if [ -z "$n" ]; then n="${1#\#}"; else act="$1"; fi; shift ;;
+    esac
+  done
+  [[ "$n" =~ ^[0-9]+$ ]] || die "作業カードの番号を指定してください（例: decide 12 adopt）。"
+  case "$act" in
+    adopt|採用) act="adopt"; label="$L_ADOPT"; head="採用" ;;
+    hold|保留) act="hold"; label="$L_HOLD"; head="保留" ;;
+    decline|見送り) act="decline"; label="$L_DECLINE"; head="見送り" ;;
+    combine|統合) act="combine"; label="$L_COMBINED"
+      [[ "$into" =~ ^[0-9]+$ ]] || die "統合先のカード番号を --into で指定してください（例: decide 13 combine --into 12）。"
+      [ "$into" != "$n" ] || die "同じカードには統合できません。"
+      head="#$into に統合" ;;
+    *) die "判断は adopt（採用）・hold（保留）・decline（見送り）・combine（統合）のどれかです。" ;;
+  esac
+  need_gh
+  require_leader "$force"
+  ensure_labels
+  if [ -n "$farg" ]; then src="$(read_text_arg "$farg")" || exit 1; check_secret_text "$src"; fi
+  st="$(ghq issue view "$n" -R "$REPO" --json state --jq .state 2>/dev/null)" || die "作業カード #$n が見つかりません。"
+  set_decision_labels "$n" "$label"
+  tmp="$(new_tmp)"
+  {
+    printf '<!-- kyoudou:decision %s%s -->\n#### 🧭 リーダーの判断: %s\n\n' "$act" "${into:+ $into}" "$head"
+    if [ -n "$src" ]; then cat "$src"; printf '\n'; fi
+    printf '\n<sub>判断: @%s</sub>\n' "$ME"
+  } > "$tmp"
+  gh issue comment "$n" -R "$REPO" --body-file "$tmp" >/dev/null || warn "判断の理由を書き込めませんでした。"
+  case "$act" in
+    adopt|hold)
+      [ "$st" = "OPEN" ] || gh issue reopen "$n" -R "$REPO" >/dev/null 2>&1 || true ;;
+    decline|combine)
+      [ "$st" = "OPEN" ] && { gh issue close "$n" -R "$REPO" --reason "not planned" >/dev/null 2>&1 || warn "カードを閉じられませんでした。"; } ;;
+  esac
+  if [ "$act" = "combine" ]; then
+    tmp2="$(new_tmp)"
+    {
+      printf '<!-- kyoudou:decision combine-from %s -->\n#### 🧭 リーダーの判断: #%s の案をこのカードに統合\n\n' "$n" "$n"
+      if [ -n "$src" ]; then cat "$src"; printf '\n'; fi
+      printf '\n<sub>判断: @%s</sub>\n' "$ME"
+    } > "$tmp2"
+    gh issue comment "$into" -R "$REPO" --body-file "$tmp2" >/dev/null || warn "統合先 #$into に書き込めませんでした。"
+  fi
+  quiet_thread "$n" ${into:+"$into"}
+  case "$act" in
+    adopt)   say "🧭 作業カード #$n を採用しました。" ;;
+    hold)    say "🧭 作業カード #$n を保留にしました。" ;;
+    decline) say "🧭 作業カード #$n を見送りにしました（カードは閉じました）。" ;;
+    combine) say "🧭 作業カード #$n を #$into に統合しました（#$n は閉じました）。" ;;
+  esac
+}
+
+cmd_merge() {
+  local n="" force=0 kit=0 b pr labels m i main title
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      --kit) kit=1; shift ;;
+      *) n="${1#\#}"; shift ;;
+    esac
+  done
+  if [ "$kit" -eq 1 ]; then merge_kit "$n" "$force"; return; fi
+  [[ "$n" =~ ^[0-9]+$ ]] || die "作業カードの番号を指定してください（例: merge 12）。共同作業キットの更新のプルリクエストは『merge --kit』です。"
+  need_gh
+  require_leader "$force"
+  b="card-$n"; main="$(ky_main)"
+  pr="$(gh pr list -R "$REPO" --head "$b" --state open --json number --jq '.[0].number // empty' | tr -d '\r')"
+  [ -n "$pr" ] || die "作業カード #$n のプルリクエストが見つかりません。"
+  labels="$(issue_labels "$n")"
+  case ",$labels," in
+    *",$L_ADOPT,"*) ;;
+    *) die "作業カード #$n はまだ採用されていません。先に『decide $n adopt』で採用してください。" 4 ;;
+  esac
+  # 下書きのプルリクエストは、まだ作業の途中なのでマージしない（GitHub もマージさせない）
+  [ "$(gh pr view "$pr" -R "$REPO" --json isDraft --jq .isDraft 2>/dev/null | tr -d '\r')" = "true" ] \
+    && die "プルリクエスト #$pr は下書きです（まだ作業の途中です）。担当者が下書きを解除すると（send --ready）、マージできます。"
+  m="UNKNOWN"; i=0
+  while [ $i -lt 6 ]; do
+    m="$(gh pr view "$pr" -R "$REPO" --json mergeable --jq .mergeable | tr -d '\r')"
+    [ "$m" != "UNKNOWN" ] && break
+    i=$((i + 1)); sleep 2
+  done
+  if [ "$m" = "CONFLICTING" ]; then
+    die "プルリクエスト #$pr は、$main とコンフリクトがあります。担当者に『最新を受け取って（sync）コンフリクトを解消して』と伝えてください。" 3
+  fi
+  title="$(gh pr view "$pr" -R "$REPO" --json title --jq .title | tr -d '\r')"
+  gh pr merge "$pr" -R "$REPO" --squash --subject "$title (#$pr)" --body "作業カード #$n" >/dev/null \
+    || die "マージに失敗しました。"
+  if [ "$(ky_branch)" = "$main" ] && ! is_dirty; then
+    git pull -q --ff-only origin "$main" 2>/dev/null || true
+  else
+    git fetch -q origin 2>/dev/null || true
+  fi
+  quiet_thread "$pr" "$n"
+  say "🎉 作業カード #$n（プルリクエスト #$pr）を $main にマージしました。カードは自動で完了になります。"
+}
+
+# 共同作業キットの整備のプルリクエスト（ブランチ kyoudou-…。setup や設定の変更が出したもの）をマージする。
+# 作業カードがないので、採用の確かめはしない（リーダーだけができる）
+merge_kit() { # $1 = プルリクエストの番号（省略すると、1 件だけのときはそれ）  $2 = 1 ならリーダーの確かめを飛ばす
+  local pr="${1#\#}" main list cnt m i title head
+  need_gh
+  require_leader "${2:-0}"
+  main="$(ky_main)"
+  list="$(gh pr list -R "$REPO" --state open --base "$main" --limit 50 --json number,headRefName,title \
+    --jq '.[] | select(.headRefName | startswith("kyoudou-")) | "\(.number)\t\(.headRefName)\t\(.title)"' | tr -d '\r')"
+  if [ -z "$pr" ]; then
+    [ -n "$list" ] || die "マージを待っている、共同作業キットのプルリクエストはありません。"
+    cnt="$(printf '%s\n' "$list" | grep -c .)"
+    [ "$cnt" -eq 1 ] || die "共同作業キットのプルリクエストが $cnt 件あります。番号を指定してください（例: merge --kit 12）。
+$(printf '%s\n' "$list" | awk -F'\t' '{ print "- #" $1 " " $3 }')"
+    pr="${list%%$'\t'*}"
+  fi
+  [[ "$pr" =~ ^[0-9]+$ ]] || die "プルリクエストの番号を指定してください（例: merge --kit 12）。"
+  head="$(printf '%s\n' "$list" | awk -F'\t' -v n="$pr" '$1 == n { print $2 }')"
+  [ -n "$head" ] || die "プルリクエスト #$pr は、共同作業キットの整備のもの（ブランチ kyoudou-…）ではないか、もう閉じています。作業カードのプルリクエストは『merge カードの番号』でマージします。"
+  [ "$(gh pr view "$pr" -R "$REPO" --json isDraft --jq .isDraft 2>/dev/null | tr -d '\r')" = "true" ] \
+    && die "プルリクエスト #$pr は下書きです。GitHub で下書きを解除してから、マージしてください。"
+  m="UNKNOWN"; i=0
+  while [ $i -lt 6 ]; do
+    m="$(gh pr view "$pr" -R "$REPO" --json mergeable --jq .mergeable | tr -d '\r')"
+    [ "$m" != "UNKNOWN" ] && break
+    i=$((i + 1)); sleep 2
+  done
+  [ "$m" = "CONFLICTING" ] && die "プルリクエスト #$pr は、$main とコンフリクトがあります。$main でキットを更新して、もう一度 setup してください（このプルリクエストは閉じてかまいません）。" 3
+  title="$(gh pr view "$pr" -R "$REPO" --json title --jq .title | tr -d '\r')"
+  gh pr merge "$pr" -R "$REPO" --squash --subject "$title (#$pr)" --body "共同作業キット" >/dev/null \
+    || die "マージに失敗しました。"
+  # setup のあとは、そのブランチにいる。中身は main に入ったので、main に戻って最新を受け取り、ブランチを消す
+  if [ "$(ky_branch)" = "$head" ] && ! is_dirty; then
+    git switch -q "$main" 2>/dev/null && say "↩ $main に戻りました。"
+  fi
+  if [ "$(ky_branch)" = "$main" ] && ! is_dirty; then
+    git pull -q --ff-only origin "$main" 2>/dev/null || true
+  else
+    git fetch -q origin 2>/dev/null || true
+  fi
+  [ "$(ky_branch)" != "$head" ] && git branch -D "$head" >/dev/null 2>&1
+  quiet_thread "$pr" ""
+  say "🎉 共同作業キットのプルリクエスト #$pr を $main にマージしました。メンバーのパソコンには、次に sync したときに入ります。"
+}
+
+cmd_member() {
+  local sub="${1:-list}" who
+  [ $# -gt 0 ] && shift
+  need_gh
+  case "$sub" in
+    add)
+      who="${1:-}"; who="${who#@}"
+      [[ "$who" =~ ^[A-Za-z0-9-]+$ ]] || die "GitHub のユーザー名を指定してください（例: member add 424m-lang）。"
+      require_leader 0
+      gh api -X PUT "repos/$REPO/collaborators/$who" -f permission=push >/dev/null \
+        || die "招待できませんでした。ユーザー名が正しいか確認してください。"
+      say "✉ @$who を招待しました。相手が GitHub からのメール、または https://github.com/$REPO/invitations で承認すると参加できます。"
+      ;;
+    leader)
+      local want cur main sha b out url
+      want="$(printf '%s' "${1:-}" | tr -d ' @')"
+      [ -n "$want" ] || die "新しいリーダーの GitHub ユーザー名を指定してください（例: member leader 424m-lang。複数ならカンマ区切り）。"
+      load_me
+      main="$(ky_main)"
+      # いまのリーダーは、GitHub の main の設定から読む（このパソコンの設定は、古いことがある）
+      cur="$(gh api "repos/$REPO/contents/.kyoudou/config?ref=$main" --jq .content 2>/dev/null | tr -d '\r\n' | base64 -d 2>/dev/null \
+             | tr -d '\r' | grep -E '^leader=' | tail -n 1 | cut -d= -f2- | tr -d ' ')"
+      [ -n "$cur" ] || cur="$(cfg leader "" | tr -d ' ')"
+      [ -n "$cur" ] || die "リーダーがまだ決まっていません。最初の設定は setup で行います。"
+      [ "$(lc "$want")" = "$(lc "$cur")" ] && { say "リーダーは、すでに @${cur//,/、@} です。"; return 0; }
+      can_change_leader "$ME" "$cur" || die "リーダーを変えられるのは、いまのリーダー（@${cur//,/、@}）か、リポジトリの管理者だけです。あなたは @$ME です。" 5
+      check_leader_names "$want"
+      set_config_on_github leader "$want" "$main" "リーダーを ${want//,/、} に変える"
+      say "   いま: @${cur//,/、@} → これから: @${want//,/、@}"
+      ;;
+    list)
+      say "■ メンバー（リポジトリに書き込める人）"
+      gh api "repos/$REPO/collaborators" --jq '.[] | "- @\(.login)"' 2>/dev/null || warn "メンバーを読み込めませんでした。"
+      gh api "repos/$REPO/invitations" --jq '.[] | "- @\(.invitee.login)（招待中）"' 2>/dev/null || true
+      say "リーダー: $(cfg leader "（未設定）")"
+      ;;
+    *) die "member add <GitHubのユーザー名>・member leader <GitHubのユーザー名>・member list のどれかを使ってください。" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------
+# 会議メモ（ラベル「会議メモ」の Issue）
+#   本文の見出し: ### 議題 / ### 話したこと / ### 決まったこと / ### 次までにやること
+#   やることの行: - [ ] やること（担当: ユーザー名、期限: 2026-12-20）→ #作業カードの番号
+#   Web 版（web/src/actions.js の buildMeetingBody）とボードも、同じ形で読み書きする
+# ---------------------------------------------------------------------
+meeting_jq() { printf '%s\n%s' "$(cat "$KY_LIB/meeting.jq")" "$1"; }
+
+# 採用できるのはカードを出すリポジトリのリーダー本人。参加者の名前は大文字・小文字を区別しない。
+# （$1 = 参加者の名前を空白で区切ったもの。macOS 標準の bash 3.2 でも動くように、${x,,} や配列は使わない）
+can_adopt_meeting_task() {
+  is_leader "$ME" || return 1
+  in_logins "$ME" "$(printf '%s' "$1" | tr -s ' \t' ',,')"
+}
+
+# AI が書いた本文から、キットが組み立て直す部分（印のコメント・日付と参加の行・最後の署名）を取り除く
+meeting_clean_body() {
+  awk '/^<!-- kyoudou:(meeting|date|attendees)[ >]/ { next }
+       /^\*\*日付\*\*[:：]/ { next }
+       /^<sub>📝 会議メモ/ { next }
+       { l[++n] = $0 }
+       END {
+         while (n > 0 && (l[n] ~ /^[[:space:]]*$/ || l[n] ~ /^-{3,}[[:space:]]*$/)) n--
+         s = 1; while (s <= n && l[s] ~ /^[[:space:]]*$/) s++
+         for (i = s; i <= n; i++) print l[i]
+       }' "$1"
+}
+
+build_meeting_body() { # $1=日付 $2=参加者(a | b) $3=本文ファイル $4=書きました|直しました
+  printf '<!-- kyoudou:meeting v1 -->\n<!-- kyoudou:date %s -->\n<!-- kyoudou:attendees %s -->\n\n' "$1" "$2"
+  printf '**日付**: %s ／ **参加**: %s\n\n' "$(jp_date "$1")" "$(list_human "$2")"
+  meeting_clean_body "$3"
+  printf '\n---\n<sub>📝 会議メモ ・ %s で @%s が%s</sub>\n' "${KY_TOOL:-kyoudou}" "$ME" "$4"
+}
+
+meeting_num_arg() {
+  local n="${1:-}"; n="${n#\#}"
+  [[ "$n" =~ ^[0-9]+$ ]] || die "会議メモの番号を指定してください（例: meeting show 21）。"
+  printf '%s' "$n"
+}
+
+meeting_print_acts() { # $1=番号
+  gh issue view "$1" -R "$REPO" --json body \
+    --jq "$(meeting_jq 'macts as $a | if ($a | length) == 0 then "  （次までにやることは、まだありません）" else range(0; $a | length) as $i | $a[$i] | mactline($i) end')" 2>/dev/null
+}
+
+cmd_meeting_new() {
+  local title="" date="" att="" bodyarg="" bf tmp url num
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --date) date="${2:-}"; shift 2 ;;
+      --attendees) att="${2:-}"; shift 2 ;;
+      --file|--body-file) bodyarg="${2:-}"; shift 2 ;;
+      *) die "わからない指定です: $1" ;;
+    esac
+  done
+  [ -n "$title" ] || die "--title（会議の名前）を指定してください。"
+  [ -n "$bodyarg" ] || die "--file で会議メモの本文を渡してください（見出し: ### 議題 / ### 話したこと / ### 決まったこと / ### 次までにやること）。"
+  [ -n "$date" ] || date="$(date +%Y-%m-%d)"
+  is_date "$date" || die "--date（会議の日付）は 2026-12-16 の形で指定してください。"
+  need_gh; load_me
+  att="$(norm_logins "$att")" || exit 1
+  bf="$(read_text_arg "$bodyarg")" || exit 1
+  [ -s "$bf" ] || die "会議メモの本文が空です。"
+  tmp="$(new_tmp)"
+  build_meeting_body "$date" "$att" "$bf" "書きました" > "$tmp"
+  check_secret_text "$tmp"
+  ensure_labels
+  url="$(ghq issue create -R "$REPO" --title "$title" --body-file "$tmp" --label "$L_MEET")" \
+    || die "会議メモを記録できませんでした。"
+  url="${url##*$'\n'}"
+  num="${url##*/}"
+  quiet_thread "$num"
+  say "📝 会議メモ #$num「$title」を記録しました: $url"
+  say "■ 次までにやること"
+  meeting_print_acts "$num"
+  say "   やることを作業カードにするときは: meeting task $num 番号（会議に参加したリーダーがカードにすると「採用」から始まります）"
+}
+
+cmd_meeting_list() {
+  local limit="${1:-20}"
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=20
+  need_gh
+  gh issue list -R "$REPO" --label "$L_MEET" --state all --limit "$limit" --json number,title,body,createdAt \
+    --jq "$(meeting_jq 'if length == 0 then "まだ会議メモはありません。" else .[] | "#\(.number)  \(mdate)  \(.title)  （決まったこと \(mdecisions | length) 件・やること \(macts | length) 件、うち作業カード \([macts[] | select(.card != null)] | length) 件）" end')" \
+    || die "会議メモを読み込めませんでした。"
+}
+
+cmd_meeting_show() {
+  local n; n="$(meeting_num_arg "${1:-}")" || exit 1
+  need_gh
+  gh issue view "$n" -R "$REPO" --json number,title,body,url,labels,author,createdAt \
+    --jq "$(meeting_jq 'if ismeeting | not then "#\(.number) は会議メモではありません（ラベル「会議メモ」が付いていません）。" else
+      "# 会議メモ #\(.number)「\(.title)」", "日付: \(mdate) ／ 参加: \(mattendees | if length == 0 then "（未記入）" else map("@" + .) | join("、") end) ／ 書いた人: @\(.author.login) ／ URL: \(.url)", "",
+      mstrip, "",
+      "---- 次までにやること（番号は meeting task で使います） ----",
+      (macts as $a | if ($a | length) == 0 then "  （ありません）" else range(0; $a | length) as $i | $a[$i] | mactline($i) end) end')" \
+    || die "会議メモ #$n を読み込めませんでした。"
+}
+
+cmd_meeting_edit() {
+  local n="" title="" date="__keep__" att="__keep__" bodyarg="" cur bf tmp
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --date) date="${2:-}"; shift 2 ;;
+      --attendees) att="${2:-}"; shift 2 ;;
+      --file|--body-file) bodyarg="${2:-}"; shift 2 ;;
+      -*) die "わからない指定です: $1" ;;
+      *) n="$1"; shift ;;
+    esac
+  done
+  n="$(meeting_num_arg "$n")" || exit 1
+  need_gh; load_me
+  cur="$(new_tmp)"
+  gh issue view "$n" -R "$REPO" --json body,labels --jq "$(meeting_jq 'if ismeeting then .body else "__NOT_MEETING__" end')" > "$cur" \
+    || die "会議メモ #$n を読み込めませんでした。"
+  tr -d '\r' < "$cur" > "$cur.x" && mv "$cur.x" "$cur"
+  grep -qx '__NOT_MEETING__' "$cur" && die "#$n は会議メモではありません（ラベル「$L_MEET」が付いていません）。"
+  if [ "$date" = "__keep__" ]; then date="$(sed -n 's/^<!-- kyoudou:date \(.*\) -->$/\1/p' "$cur" | head -n 1)"; fi
+  is_date "$date" || die "--date（会議の日付）は 2026-12-16 の形で指定してください。"
+  if [ "$att" = "__keep__" ]; then att="$(sed -n 's/^<!-- kyoudou:attendees \(.*\) -->$/\1/p' "$cur" | head -n 1)"; else att="$(norm_logins "$att")" || exit 1; fi
+  if [ -n "$bodyarg" ]; then bf="$(read_text_arg "$bodyarg")" || exit 1; else bf="$cur"; fi
+  tmp="$(new_tmp)"
+  build_meeting_body "$date" "$att" "$bf" "直しました" > "$tmp"
+  check_secret_text "$tmp"
+  if [ -n "$title" ]; then
+    gh issue edit "$n" -R "$REPO" --title "$title" --body-file "$tmp" >/dev/null || die "会議メモ #$n を直せませんでした。"
+  else
+    gh issue edit "$n" -R "$REPO" --body-file "$tmp" >/dev/null || die "会議メモ #$n を直せませんでした。"
+  fi
+  quiet_thread "$n"
+  say "📝 会議メモ #$n を直しました。"
+  say "■ 次までにやること"
+  meeting_print_acts "$n"
+}
+
+# 会議メモの「次までにやること」の k 番目を、作業カードにする。ブランチには移らない
+# 会議に参加したリーダーがカードにすると「採用」から始める
+cmd_meeting_task() {
+  local n="" k="" areas="" files="" info line card assignee due text mtitle mdate att dl bf tmp url num cur who
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --areas) areas="${2:-}"; shift 2 ;;
+      --files) files="${2:-}"; shift 2 ;;
+      -*) die "わからない指定です: $1" ;;
+      *) if [ -z "$n" ]; then n="$1"; else k="$1"; fi; shift ;;
+    esac
+  done
+  n="$(meeting_num_arg "$n")" || exit 1
+  [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] || die "どのやることかを番号で指定してください（例: meeting task $n 1）。番号は meeting show $n で確かめられます。"
+  need_gh; load_me
+  info="$(ghq issue view "$n" -R "$REPO" --json title,body,labels,createdAt \
+    --jq "$(meeting_jq "if ismeeting | not then \"NOT_MEETING\" else (macts[$((k - 1))]) as \$a | if \$a == null then \"NO_ACT\" else [(\$a.line | tostring), (if \$a.card then \$a.cardRepo + \"#\" + \$a.card else \"\" end), \$a.assignee, \$a.due, .title, mdate, (mattendees | map(select(test(\"^[A-Za-z0-9-]+$\"))) | join(\" \")), \$a.text] | join(\"\u001f\") end end")")" \
+    || die "会議メモ #$n を読み込めませんでした。"
+  case "$info" in
+    NOT_MEETING) die "#$n は会議メモではありません（ラベル「$L_MEET」が付いていません）。" ;;
+    NO_ACT) die "会議メモ #$n に、やることの $k 番目がありません。meeting show $n で番号を確かめてください。" ;;
+  esac
+  # 区切りはタブではなく \x1f（タブだと、空の欄が詰められてずれる）
+  IFS=$'\x1f' read -r line card assignee due mtitle mdate att text <<EOF
+$info
+EOF
+  [ -z "$card" ] || die "そのやることは、すでに作業カード $card になっています。"
+  [ -n "$text" ] || die "やることの文が空です。"
+  areas="$(norm_list "$areas")"; files="$(norm_list "$files")"
+  bf="$(new_tmp)"
+  {
+    printf '### やりたいこと\n%s\n\n' "$text"
+    printf '### 理由・背景\n会議メモ #%s「%s」（%s）で決まった「次までにやること」です。\n' "$n" "$mtitle" "$(jp_date "$mdate")"
+  } > "$bf"
+  tmp="$(new_tmp)"
+  build_card_body "$areas" "$files" "$bf" "$due" "$n" > "$tmp"
+  check_secret_text "$tmp"
+  ensure_labels
+  # 担当にできる人か、先に確かめる（gh は、担当を付けられないと、カードを作ったあとで失敗するため）
+  who="${assignee:-$ME}"
+  if [ "$who" != "$ME" ] && ! gh api "repos/$REPO/assignees/$who" --silent >/dev/null 2>&1; then
+    warn "@$who を担当にできないため、あなたを担当にします（その人がリポジトリのメンバーか、名前が正しいかを確かめてください）。"
+    who="$ME"
+  fi
+  dl="$L_WAIT"
+  if can_adopt_meeting_task "$att"; then dl="$L_ADOPT"; fi
+  url="$(ghq issue create -R "$REPO" --title "$text" --body-file "$tmp" --label "$L_CARD" --label "$dl" --assignee "$who")" \
+    || die "作業カードを作れませんでした。"
+  url="${url##*$'\n'}"
+  num="${url##*/}"
+  if [ "$dl" = "$L_ADOPT" ]; then
+    tmp="$(new_tmp)"
+    printf '<!-- kyoudou:decision adopt -->\n<!-- kyoudou:by-meeting #%s -->\n#### 🧭 採用から始めます（会議で決まったやること）\n\n会議メモ #%s「%s」（%s）のやることを、会議に参加したリーダー（@%s）がカードにしたため、「採用」から始めます。\n' \
+      "$n" "$n" "$mtitle" "$(jp_date "$mdate")" "$ME" > "$tmp"
+    gh issue comment "$num" -R "$REPO" --body-file "$tmp" >/dev/null 2>&1 || warn "作業カード #$num に、採用の記録を書き込めませんでした。"
+    say "✅ 会議 #$n のやること「$text」を、作業カード #$num にしました（担当 @$who・採用）: $url"
+  else
+    say "✅ 会議 #$n のやること「$text」を、作業カード #$num にしました（担当 @$who・採用待ち）: $url"
+  fi
+  # 会議メモのその行に「→ #番号」を書き足す（ほかの行には触らない）
+  cur="$(new_tmp)"
+  gh issue view "$n" -R "$REPO" --json body --jq .body > "$cur" && tr -d '\r' < "$cur" > "$cur.x" && mv "$cur.x" "$cur" \
+    && awk -v ln="$((line + 1))" -v add=" → #$num" 'NR == ln { sub(/[[:space:]]+$/, ""); $0 = $0 add } { print }' "$cur" > "$cur.y" \
+    && gh issue edit "$n" -R "$REPO" --body-file "$cur.y" >/dev/null \
+    || warn "会議メモ #$n に「→ #$num」を書き足せませんでした。必要なら meeting edit $n で直してください。"
+  rm -f "$cur.y"
+  if [ "$who" != "$ME" ]; then
+    tmp="$(new_tmp)"
+    printf '会議メモ #%s「%s」で決まった「次までにやること」を作業カードにしました。この作業の担当は `@%s` さんです。%s%s\n' \
+      "$n" "$mtitle" "$who" "$( [ -n "$due" ] && printf '期限は %s です。' "$(jp_date "$due")" )" \
+      "$( [ "$dl" = "$L_ADOPT" ] && printf '会議に参加したリーダーがカードにしたため、「採用」から始めます。' )" > "$tmp"
+    cmd_notice "$num" --file "$tmp" >/dev/null 2>&1 && say "📣 担当の @$who さん（と、その AI）に知らせました。" \
+      || warn "担当の @$who さんに知らせられませんでした。"
+  fi
+  quiet_thread "$num" "$n"
+  status_text overlaps "$num" 2>/dev/null || true
+  say "   この作業を始めるときは: start $num（ブランチ card-$num に移ります）"
+}
+
+cmd_meeting() {
+  local sub="${1:-list}"
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    new) cmd_meeting_new "$@" ;;
+    list) cmd_meeting_list "$@" ;;
+    show) cmd_meeting_show "$@" ;;
+    edit) cmd_meeting_edit "$@" ;;
+    task) cmd_meeting_task "$@" ;;
+    *) die "meeting new / meeting list / meeting show / meeting edit / meeting task のどれかを使ってください。" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------
+# 共同作業ボード（board）
+# ---------------------------------------------------------------------
+# リポジトリのアイコンを探す場所（Web 版の web/src/icon.js の ICON_CANDIDATES と同じ並び）。
+# .kyoudou/config の icon= に場所を書けば、そちらを先に使う（none で使わない）
+ICON_CANDIDATES="public/icons/icon-192.png public/icon-192.png icon-192.png public/apple-touch-icon.png apple-touch-icon.png public/icon.svg icon.svg public/icons/icon-512.png public/icon-512.png icon-512.png public/favicon.svg favicon.svg public/favicon.png favicon.png"
+ICON_MAX_BYTES=307200
+
+icon_mime() {
+  case "$(printf '%s' "${1##*.}" | tr 'A-Z' 'a-z')" in
+    png) printf 'image/png' ;; svg) printf 'image/svg+xml' ;; ico) printf 'image/x-icon' ;;
+    jpg|jpeg) printf 'image/jpeg' ;; webp) printf 'image/webp' ;; gif) printf 'image/gif' ;;
+    *) return 1 ;;
+  esac
+}
+
+# 共同作業ボードに出すアイコンを、data: の URL にして返す（見つからなければ何も返さない）。
+# コミットされたファイルだけを使う（Web 版が GitHub から読むものと、そろえるため）
+board_icon() {
+  local want p f sz mime
+  want="$(cfg icon "" | tr -d ' ')"
+  [ "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" = "none" ] && return 0
+  for p in $want $ICON_CANDIDATES; do
+    [[ "$p" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || continue
+    case "/$p/" in */./*|*/../*) continue ;; esac
+    f="$KY_ROOT/$p"
+    [ -f "$f" ] || continue
+    git -C "$KY_ROOT" ls-files --error-unmatch -- "$p" >/dev/null 2>&1 || continue
+    mime="$(icon_mime "$p")" || continue
+    sz="$(wc -c < "$f" | tr -d ' ')"
+    [ "$sz" -gt 0 ] 2>/dev/null && [ "$sz" -le "$ICON_MAX_BYTES" ] || continue
+    printf 'data:%s;base64,%s' "$mime" "$(base64 < "$f" | tr -d '\r\n')"
+    return 0
+  done
+  return 0
+}
+
+# 共同作業ボードのメンバーの表示（名前・色）。共同作業ボードの Issue の、本人のコメント（Web 版の web/src/board-data.js と同じ）
+board_profiles() {
+  local owner="${REPO%%/*}" name="${REPO#*/}"
+  gh api graphql -f owner="$owner" -f name="$name" -f label="共同作業ボード" -f query='
+    query($owner: String!, $name: String!, $label: String!) {
+      repository(owner: $owner, name: $name) {
+        issues(first: 5, labels: [$label], states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}) {
+          nodes { body comments(last: 100) { nodes { author { login } body updatedAt } } }
+        }
+      }
+    }' --jq '[.data.repository.issues.nodes[]? | select((.body // "") | contains("<!-- kyoudou:profiles -->"))
+      | .comments.nodes[] | select(.author.login != null and ((.body // "") | contains("<!-- kyoudou:profile -->")))
+      | {login: .author.login, body, updatedAt}]' 2>/dev/null
+}
+
+cmd_board() {
+  local open=1 out ti tp tm tw tv tf
+  [ "${1:-}" = "--no-open" ] && open=0
+  need_gh; load_me
+  out="$KY_DIR/board/data.js"
+  ti="$(new_tmp)"; tp="$(new_tmp)"; tm="$(new_tmp)"; tw="$(new_tmp)"; tv="$(new_tmp)"; tf="$(new_tmp)"
+  say "共同作業ボードを作っています…"
+  gh issue list -R "$REPO" --label "$L_CARD" --state all --limit 500 \
+    --json number,title,body,state,stateReason,labels,author,assignees,createdAt,updatedAt,closedAt,url,comments > "$ti" \
+    || die "作業カードを読み込めませんでした。"
+  gh pr list -R "$REPO" --state all --limit 200 \
+    --json number,title,body,state,author,createdAt,mergedAt,mergedBy,closedAt,headRefName,url,isDraft,mergeable,files,closingIssuesReferences > "$tp" \
+    || die "プルリクエストを読み込めませんでした。"
+  gh issue list -R "$REPO" --label "$L_MEET" --state all --limit 200 \
+    --json number,title,body,state,author,createdAt,updatedAt,url > "$tm" 2>/dev/null || printf '[]' > "$tm"
+  [ -s "$tm" ] || printf '[]' > "$tm"
+  # リポジトリのメンバー（書き込める人だけ読める）と、招待中の人（管理者だけ読める）。読めなければ null
+  gh api "repos/$REPO/collaborators?per_page=100" --jq '[.[] | {login, permission: (.role_name // "")}]' > "$tw" 2>/dev/null || printf 'null' > "$tw"
+  [ -s "$tw" ] || printf 'null' > "$tw"
+  gh api "repos/$REPO/invitations?per_page=100" --jq '[.[] | select(.invitee != null) | {login: .invitee.login, createdAt: .created_at}]' > "$tv" 2>/dev/null || printf 'null' > "$tv"
+  [ -s "$tv" ] || printf 'null' > "$tv"
+  board_profiles > "$tf" || printf '[]' > "$tf"
+  [ -s "$tf" ] || printf '[]' > "$tf"
+  {
+    printf 'window.KYOUDOU_DATA = {\n'
+    printf '"version": %s,\n' "$(json_str "$KY_VERSION")"
+    printf '"generatedAt": %s,\n' "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+    printf '"project": %s,\n' "$(json_str "$(cfg project_name "$NAME")")"
+    printf '"repo": %s,\n' "$(json_str "$REPO")"
+    printf '"leaders": %s,\n' "$(json_str "$(cfg leader "")")"
+    printf '"me": %s,\n' "$(json_str "$ME")"
+    printf '"mainBranch": %s,\n' "$(json_str "$(ky_main)")"
+    printf '"prototypeBeforeAdopt": %s,\n' "$(json_str "$(cfg prototype_before_adopt yes)")"
+    printf '"autoMerge": %s,\n' "$(json_str "$(cfg auto_merge off)")"
+    printf '"icon": %s,\n' "$(json_str "$(board_icon)")"
+    printf '"kitUpdate": %s,\n' "$(kit_update_json)"
+    printf '"issues": '; cat "$ti"; printf ',\n'
+    printf '"prs": '; cat "$tp"; printf ',\n'
+    printf '"meetings": '; cat "$tm"; printf ',\n'
+    printf '"members": '; cat "$tw"; printf ',\n'
+    printf '"invitations": '; cat "$tv"; printf ',\n'
+    printf '"profiles": '; cat "$tf"; printf '\n};\n'
+  } > "$out"
+  say "✅ 共同作業ボードを最新にしました: $(disp_path "$KY_DIR/board/index.html")"
+  [ "$open" -eq 1 ] && open_file "$KY_DIR/board/index.html"
+  return 0
+}
+
+# ---------------------------------------------------------------------
+# 初期設定・点検
+# ---------------------------------------------------------------------
+cmd_setup() {
+  local project="" leader="" commit=1 main f msg am="" amc="" amc_set=0 pushed=0 kitpr=0 icon="" icon_set=0 chk="" chk_set=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name|--project) project="${2:-}"; shift 2 ;;
+      --leader) leader="${2:-}"; shift 2 ;;
+      --no-commit) commit=0; shift ;;
+      --auto-merge)
+        case "${2:-}" in
+          adopted|on|yes) am="adopted" ;;
+          off|no) am="off" ;;
+          *) die "--auto-merge には adopted（採用したカードを自動でマージする）か off を指定してください。" ;;
+        esac
+        shift 2 ;;
+      --auto-merge-check) amc="${2:-}"; amc_set=1; shift 2 ;;
+      --icon) icon="${2:-}"; icon_set=1; shift 2 ;;
+      --check) chk="${2:-}"; chk_set=1; shift 2 ;;
+      *) die "わからない指定です: $1" ;;
+    esac
+  done
+  case "$amc" in *$'\n'*|*$'\r'*) die "--auto-merge-check のコマンドは 1 行で書いてください。" ;; esac
+  case "$chk" in *$'\n'*|*$'\r'*) die "--check のコマンドは 1 行で書いてください。" ;; esac
+  need_gh; load_me
+  # 自動マージの切り替えは、リーダーだけ（リーダーがまだ決まっていないときは、最初の設定として受け付ける）
+  if [ -n "$am$amc" ] || [ "$amc_set" -eq 1 ] || [ "$chk_set" -eq 1 ]; then
+    if [ -n "$(cfg leader "")" ] && ! is_leader "$ME"; then
+      die "自動マージと確認のコマンドの設定は、リーダー（@$(cfg leader "")）だけが変えられます。" 5
+    fi
+  fi
+  main="$(ky_main)"
+  [ -n "$project" ] || project="$(cfg project_name "$NAME")"
+  if [ -n "$leader" ]; then
+    leader="$(printf '%s' "$leader" | tr -d ' @')"
+    if [ -n "$(cfg leader "")" ] && [ "$(lc "$leader")" != "$(lc "$(cfg leader "" | tr -d ' ')")" ]; then
+      can_change_leader "$ME" || die "リーダーを変えられるのは、いまのリーダー（@$(cfg leader "")）か、リポジトリの管理者だけです。あなたは @$ME です。" 5
+      check_leader_names "$leader"
+    fi
+  fi
+  [ -n "$leader" ] || leader="$(cfg leader "$ME")"
+  leader="$(printf '%s' "$leader" | tr -d ' @')"
+  cfg_set project_name "$project"
+  cfg_set leader "$leader"
+  cfg_set main_branch "$main"
+  cfg_set prototype_before_adopt "$(cfg prototype_before_adopt yes)"
+  cfg_set log_reminder_minutes "$(cfg log_reminder_minutes 30)"
+  [ -n "$am" ] && cfg_set auto_merge "$am"
+  [ "$amc_set" -eq 1 ] && cfg_set auto_merge_check "$amc"
+  if [ "$chk_set" -eq 1 ]; then [ "$chk" = "none" ] && chk=""; cfg_set check_command "$chk"; fi
+  if [ "$icon_set" -eq 1 ]; then
+    icon="${icon#./}"
+    if [ -n "$icon" ] && [ "$icon" != "none" ]; then
+      { [[ "$icon" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && icon_mime "$icon" >/dev/null; } \
+        || die "--icon には、リポジトリの中の画像ファイルの場所（例: public/icons/icon-192.png）か none を指定してください。"
+      [ -f "$KY_ROOT/$icon" ] || warn "$icon が見つかりません。ファイルを置いてコミットすると、共同作業ボードに出ます。"
+    fi
+    cfg_set icon "$icon"
+  fi
+  if [ "$(cfg auto_merge off)" = "adopted" ] && [ ! -f "$KY_ROOT/.github/workflows/kyoudou-auto-merge.yml" ]; then
+    warn "自動マージの仕組み（.github/workflows/kyoudou-auto-merge.yml）がありません。キットを最新版に更新してください（install.sh）。"
+  fi
+  ensure_labels
+  gh repo edit "$REPO" --delete-branch-on-merge --enable-squash-merge >/dev/null 2>&1 \
+    || warn "マージ後にブランチを自動で消す設定にできませんでした（権限がない可能性）。"
+  say "⚙ 設定しました: 表示名「$project」／ リーダー @$leader ／ main ブランチ「$main」"
+  say "   自動マージ: $(auto_merge_text)"
+  if [ -n "$(cfg check_command "")" ]; then say "   プルリクエストを出す前の確認: $(cfg check_command "")（各自が check で実行します）"; fi
+  if [ "$commit" -eq 1 ]; then
+    if [ "$(ky_branch)" = "$main" ]; then
+      for f in .kyoudou .claude AGENTS.md CLAUDE.md .gitignore .gitattributes .github/workflows/kyoudou-auto-merge.yml; do
+        [ -e "$f" ] && git add -- "$f"
+      done
+      git add --chmod=+x -- .kyoudou/bin/kyoudou 2>/dev/null || true
+      if [ -n "$(git diff --cached --name-only)" ]; then
+        ensure_identity
+        if git cat-file -e "HEAD:.kyoudou/bin/kyoudou" 2>/dev/null \
+           && git diff --cached --name-only | tr -d '\r' | grep -qv '^\.kyoudou/config$'; then
+          # キットの更新: 作業カードにせず、ラベル「共同作業キット」のプルリクエストにする（リーダーがマージする）
+          kit_pr_commit "$main" && kitpr=1
+        else
+          # 最初の導入と、設定（.kyoudou/config）だけの変更: これまでどおり main に直接コミットする
+          msg="共同作業キットを設定"
+          git cat-file -e "HEAD:.kyoudou/bin/kyoudou" 2>/dev/null && msg="共同作業キットの設定を変更"
+          if git commit -q -m "$msg" && git push -q origin "$main"; then
+            pushed=1
+            say "💾 キットと設定を $main にコミットして、GitHub にプッシュしました。"
+          else
+            warn "設定のコミットまたはプッシュに失敗しました。"
+          fi
+        fi
+      fi
+    else
+      warn "$main にいないため、設定のコミットはしていません。"
+    fi
+  fi
+  # 自動マージをオンにしたら、いま開いているプルリクエストも一度確かめてもらう
+  if [ "$am" = "adopted" ] && [ "$pushed" -eq 1 ]; then
+    if gh workflow run kyoudou-auto-merge.yml -R "$REPO" >/dev/null 2>&1; then
+      say "🔁 いま開いているプルリクエストを、自動マージの仕組みで確かめ始めました（GitHub の Actions の画面で見られます）。"
+    else
+      warn "自動マージの仕組みを動かせませんでした。GitHub のリポジトリの Settings → Actions で、Actions が使える設定になっているか確かめてください。"
+    fi
+  elif [ -n "$am" ] && [ "$kitpr" -eq 1 ]; then
+    say "   自動マージの設定は、このプルリクエストをマージしてから効きます。"
+  elif [ -n "$am" ] && [ "$pushed" -eq 0 ]; then
+    warn "自動マージの設定は、$main にコミット・プッシュしてから効きます。"
+  fi
+  setup_project_hints
+  if [ "$kitpr" -eq 0 ]; then
+    say ""
+    say "次は、メンバーを招待します: member add <GitHubのユーザー名>"
+  fi
+}
+
+# リーダー向け: メンバーの準備のための、設定ファイルの見本と、プルリクエストの前の確認の提案
+setup_project_hints() {
+  local ov sc pm=npm run c=""
+  ov="$(cd "$KY_ROOT" && env_overview quiet 2>/dev/null)"
+  if [ -n "$ov" ]; then say ""; say "$ov"; fi
+  if [ -z "$(cfg check_command "")" ] && [ -f "$KY_ROOT/package.json" ]; then
+    [ -f "$KY_ROOT/pnpm-lock.yaml" ] && pm=pnpm
+    [ -f "$KY_ROOT/yarn.lock" ] && pm=yarn
+    sc="$(tr -d '\r' < "$KY_ROOT/package.json")"
+    for run in test:all test check verify; do
+      if printf '%s' "$sc" | grep -Eq "\"$run\"[[:space:]]*:[[:space:]]*\"" \
+         && ! printf '%s' "$sc" | grep -Eq "\"$run\"[[:space:]]*:[[:space:]]*\"echo [^\"]*no test specified"; then
+        c="$pm run $run"; break
+      fi
+    done
+    if [ -n "$c" ]; then
+      say ""
+      say "🧪 プルリクエストの前の確認の候補: $c（package.json にあります）"
+      say "   メンバーがプルリクエストを出す前に実行してほしいなら、リーダーに確かめてから: setup --check \"$c\""
+    fi
+  fi
+}
+
+# 自動マージの設定を、ことばで返す
+auto_merge_text() {
+  if [ "$(cfg auto_merge off)" = "adopted" ]; then
+    if [ -n "$(cfg auto_merge_check "")" ]; then
+      printf 'オン（採用したカードのプルリクエストを、確認「%s」が通ったら自動でマージする）' "$(cfg auto_merge_check "")"
+    else
+      printf 'オン（採用したカードのプルリクエストを、コンフリクトがなければ自動でマージする）'
+    fi
+  else
+    printf 'オフ（リーダーがマージする）'
+  fi
+}
+
+# ---------------------------------------------------------------------
+# リポジトリの準備（どのリポジトリにも効く、よくある形を見て気づく）
+#   ・Node.js: package.json があるのに node_modules がない／package-lock.json のほうが新しい
+#   ・Python: requirements.txt があるのに仮想環境がない／uv.lock があるのに .venv がない
+#   ・設定ファイル: .env.example などの見本があるのに .env / .env.local がない・項目が足りない・Git に入る状態
+# 設定の値は読まない・出さない（項目の名前だけ）。そのリポジトリだけの事情は、各リポジトリの README に書く
+# ---------------------------------------------------------------------
+env_keys() { # $1 = ファイル。「名前=」の行の名前だけ
+  sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\2/p' "$1" 2>/dev/null | tr -d '\r' | sort -u | tr '\n' ' '
+}
+# 1 行に 1 つ「ng / info / ok」とタブと文を出す
+prep_items() {
+  local r="$KY_ROOT" pm inst ex="" f have="" envf="" miss="" k name
+  if [ -f "$r/package.json" ]; then
+    pm=npm
+    [ -f "$r/pnpm-lock.yaml" ] && pm=pnpm
+    [ -f "$r/yarn.lock" ] && pm=yarn
+    { [ -f "$r/bun.lockb" ] || [ -f "$r/bun.lock" ]; } && pm=bun
+    inst="$pm install"
+    if ! command -v "$pm" >/dev/null 2>&1; then
+      if [ "$pm" = npm ]; then printf 'ng\tNode.js（npm）がありません → https://nodejs.org/ から入れて、ターミナルと AI ツールを開き直してください\n'
+      else printf 'ng\t%s がありません → Node.js を入れたあと corepack enable を実行します（または npm install -g %s）\n' "$pm" "$pm"; fi
+    elif [ ! -d "$r/node_modules" ]; then
+      printf 'ng\tこのリポジトリで使う部品（node_modules）が、まだ入っていません → %s\n' "$inst"
+    elif [ "$pm" = npm ] && [ -f "$r/package-lock.json" ] && [ -f "$r/node_modules/.package-lock.json" ] \
+         && [ "$r/package-lock.json" -nt "$r/node_modules/.package-lock.json" ]; then
+      printf 'ng\t部品の一覧（package-lock.json）が変わりました。入っている部品が古いかもしれません → %s\n' "$inst"
+    else
+      printf 'ok\tこのリポジトリで使う部品（node_modules）: 入っています\n'
+    fi
+  fi
+  if [ -f "$r/uv.lock" ]; then
+    if [ -d "$r/.venv" ]; then printf 'ok\tPython の仮想環境（.venv）: あります\n'; else printf 'ng\tPython の仮想環境がありません → uv sync\n'; fi
+  elif [ -f "$r/requirements.txt" ]; then
+    if [ -d "$r/.venv" ] || [ -d "$r/venv" ]; then printf 'ok\tPython の仮想環境: あります\n'
+    else printf 'ng\tPython の仮想環境がありません → python -m venv .venv を実行し、その中の pip で pip install -r requirements.txt\n'; fi
+  fi
+  for f in .env.example .env.sample .env.template .env.dist; do [ -f "$r/$f" ] && { ex="$f"; break; }; done
+  [ -n "$ex" ] || return 0
+  for f in .env .env.local .env.development .env.development.local; do
+    [ -f "$r/$f" ] || continue
+    envf="$envf $f"
+    if ! (cd "$r" && git check-ignore -q -- "$f"); then
+      printf 'ng\t設定ファイル %s が、Git に入る状態です → .gitignore に %s を足してください（値が GitHub に載ってしまいます）\n' "$f" "$f"
+    fi
+    have="$have $(env_keys "$r/$f")"
+  done
+  # 見本の印（# kyoudou: 共有 / パソコンごと / 秘密）ごとに分ける
+  local kd ms="" ml="" mx="" mu="" le="" ns=0 nx=0 nu=0 v
+  while IFS="$(printf '\t')" read -r k kd; do
+    [ -n "$k" ] || continue
+    case "$kd" in 共有) ns=$((ns + 1)) ;; 秘密) nx=$((nx + 1)) ;; パソコンごと) ;; *) nu=$((nu + 1)) ;; esac
+    case " $have " in
+      *" $k "*)
+        if [ "$kd" = "パソコンごと" ]; then
+          v="$(env_value_line "$k" | sed 's/^[^=]*=[[:space:]]*//')"; [ -n "$v" ] || le="$le $k"
+        fi ;;
+      *) case "$kd" in 共有) ms="$ms $k" ;; パソコンごと) ml="$ml $k" ;; 秘密) mx="$mx $k" ;; *) mu="$mu $k" ;; esac ;;
+    esac
+  done <<EOF
+$(env_marks "$r/$ex")
+EOF
+  if [ -z "$envf" ]; then
+    name="$(env_local_target)"
+    printf 'ng\t設定ファイルがありません → env init で、見本 %s から %s を作ります（Git には入れません）%s%s%s\n' "$ex" "$name" \
+      "$( [ "$ns" -gt 0 ] && printf '。共有の値は見本から入ります' )" \
+      "$( [ "$nx" -gt 0 ] && printf '。秘密の値は、要るときだけリーダーから受け取ります' )" \
+      "$( [ "$nu" -gt 0 ] && printf '。印のない項目の値は、リーダーに聞きます' )"
+    return 0
+  fi
+  [ -n "$ms" ] && printf 'ng\t設定ファイル（%s）に、共有の値が入っていません:%s → env init で、見本から入ります\n' "${envf# }" "$ms"
+  [ -n "$ml" ] && printf 'info\t設定ファイル（%s）に、パソコンごとの項目がありません:%s → env init のあと、AI がこのパソコンに合わせて決めます（要るものだけ）\n' "${envf# }" "$ml"
+  [ -n "$le" ] && printf 'info\tパソコンごとの項目が空です:%s → 要るなら、AI がこのパソコンに合わせて決めます\n' "$le"
+  [ -n "$mx" ] && printf 'info\t設定ファイル（%s）に、秘密の項目がありません:%s → 要るときだけ、リーダーから受け取って、%s のいちばん下に貼り付けます\n' "${envf# }" "$mx" "$(env_local_target)"
+  [ -n "$mu" ] && printf 'info\t設定ファイル（%s）に、見本 %s の次の項目がありません:%s（要るものは、値をリーダーに聞きます）\n' "${envf# }" "$ex" "$mu"
+  [ -z "$ms$ml$mx$mu" ] && printf 'ok\t設定ファイル（%s）: 見本 %s の項目がそろっています\n' "${envf# }" "$ex"
+  return 0
+}
+# 会話を始めたとき・status・作業を始めたとき・最新を受け取ったときに、直さないと動かないもの（⚠）だけを出す。
+# 秘密の項目がない・パソコンごとの項目が空、のような「要る人だけ」のものは、doctor のときだけ出す
+# （毎回出すと、要らない人までリーダーに聞きに行ってしまうため）
+prep_notes() {
+  local out kind text
+  out="$(prep_items 2>/dev/null | grep -E '^ng	' || true)"
+  [ -n "$out" ] || return 0
+  say ""
+  say "🧰 このリポジトリの準備:"
+  while IFS="$(printf '\t')" read -r kind text; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = ng ]; then say "  ⚠ $text"; else say "  ・$text"; fi
+  done <<EOF
+$out
+EOF
+}
+
+# ---------------------------------------------------------------------
+# 設定ファイル（.env など）の値の仕分け
+#   共有         … みんな同じ値。見本（.env.example）に値ごと入れ、メンバーは何もしなくてよい
+#                  （VITE_ などで始まる値は、公開した画面に埋め込まれ、もともと誰でも見られる）
+#   パソコンごと … 保存先の場所など。各自の AI が、そのパソコンに合わせて決める
+#   秘密         … API キー・パスワードなど。リーダーが個別に渡す（env handout で渡す文を作る）
+# 見本の各項目の前の行に「# kyoudou: 共有」のような印を書く。値は画面に出さない
+# ---------------------------------------------------------------------
+ENV_LOCAL_FILES=".env.local .env.development.local .env.development .env"   # このパソコンの値を探す順
+env_example_file() {
+  local f
+  for f in .env.example .env.sample .env.template .env.dist; do [ -f "$KY_ROOT/$f" ] && { printf '%s' "$f"; return 0; }; done
+  return 1
+}
+# このパソコンの設定ファイルの名前（あるものを使う。なければ、Vite・Next.js・Nuxt は .env.local、ほかは .env）
+env_local_target() {
+  local f
+  for f in .env.local .env; do [ -f "$KY_ROOT/$f" ] && { printf '%s' "$f"; return; }; done
+  for f in "$KY_ROOT"/vite.config.* "$KY_ROOT"/next.config.* "$KY_ROOT"/nuxt.config.*; do [ -e "$f" ] && { printf '.env.local'; return; }; done
+  printf '.env'
+}
+# このパソコンの設定ファイルにある「名前=値」の行（そのまま。画面には出さない）
+env_value_line() {
+  local f l
+  for f in $ENV_LOCAL_FILES; do
+    [ -f "$KY_ROOT/$f" ] || continue
+    l="$(grep -E "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$KY_ROOT/$f" 2>/dev/null | tail -n 1 | tr -d '\r')"
+    [ -n "$l" ] && { printf '%s' "$l"; return 0; }
+  done
+  return 1
+}
+env_local_keys() { local f; for f in $ENV_LOCAL_FILES; do [ -f "$KY_ROOT/$f" ] && env_keys "$KY_ROOT/$f"; done | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '; }
+# 見本の印。出力: 「名前<TAB>種類」（印がなければ -）
+env_marks() {
+  [ -f "$1" ] || return 0
+  awk '{ sub(/\r$/, "") }
+       /^#[ \t]*kyoudou:[ \t]*/ { m = $0; sub(/^#[ \t]*kyoudou:[ \t]*/, "", m); sub(/[ \t].*$/, "", m); next }
+       /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=/ { k = $0; sub(/^[ \t]*(export[ \t]+)?/, "", k); sub(/[ \t]*=.*$/, "", k); print k "\t" (m == "" ? "-" : m); m = ""; next }
+       { m = "" }' "$1"
+}
+env_mark_of() { env_marks "$1" | awk -F '\t' -v k="$2" '$1 == k { print $2; exit }'; }
+# 名前と値の形から、種類の見当をつける（値は出さない）
+env_guess() {
+  local u v="${2:-}"
+  u="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  v="${v#[\"\']}"; v="${v%[\"\']}"
+  if [[ "$u" =~ (^|_)(DIR|PATH|FOLDER|HOME|ROOT|CACHE)(_|$) ]] || [[ "$v" =~ ^([A-Za-z]:[\\/]|/Users/|/home/|~/|\.\.?/) ]]; then
+    printf 'パソコンごと'; return
+  fi
+  if [[ "$u" =~ (^|_)(API_?KEY|KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|PWD|PRIVATE|CREDENTIALS?|AUTH|SALT|DSN|DATABASE_URL|WEBHOOK)(_|$) ]] \
+     || printf '%s' "$v" | grep -Eq '(ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abpr]-'; then
+    printf '秘密'; return
+  fi
+  if [[ "$u" =~ ^(VITE_|NEXT_PUBLIC_|NUXT_PUBLIC_|REACT_APP_|EXPO_PUBLIC_|PUBLIC_|GATSBY_) ]]; then printf '共有'; return; fi
+  printf '不明'
+}
+# 種類: 指定（--share など）> 見本の印 > 見当
+env_kind() { # $1 = 名前、$2 = 「名前=種類」の指定の一覧、$3 = 見本
+  local k="$1" given m
+  given="$(printf '%s\n' "$2" | awk -F '=' -v k="$k" '$1 == k { print $2; exit }')"
+  [ -n "$given" ] && { printf '%s' "$given"; return; }
+  m="$(env_mark_of "$3" "$k")"
+  case "$m" in 共有|パソコンごと|秘密) printf '%s' "$m"; return ;; esac
+  env_guess "$k" "$(env_value_line "$k" | sed 's/^[^=]*=[[:space:]]*//')"
+}
+env_all_keys() { # このパソコンの設定ファイルと見本の、すべての項目
+  { env_local_keys; [ -n "${1:-}" ] && [ -f "$KY_ROOT/$1" ] && env_keys "$KY_ROOT/$1"; } | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '
+}
+
+# リーダー向け: 項目の仕分けの見当と、見本の状態。$1 = quiet なら、やることがないときは何も出さない
+env_overview() {
+  local ex k kind s="" l="" x="" u="" nomark="" noex="" todo=0 exkeys
+  ex="$(env_example_file || true)"
+  [ -n "$ex" ] || [ -n "$(env_local_keys)" ] || { [ "${1:-}" = quiet ] || say "このリポジトリには、設定ファイル（.env など）がありません。"; return 0; }
+  exkeys=" $( [ -n "$ex" ] && env_keys "$KY_ROOT/$ex") "
+  for k in $(env_all_keys "$ex"); do
+    kind="$(env_kind "$k" "" "${ex:+$KY_ROOT/$ex}")"
+    case "$kind" in 共有) s="$s $k" ;; パソコンごと) l="$l $k" ;; 秘密) x="$x $k" ;; *) u="$u $k" ;; esac
+    case "$exkeys" in *" $k "*)
+      case "$(env_mark_of "$KY_ROOT/$ex" "$k")" in 共有|パソコンごと|秘密) ;; *) nomark="$nomark $k"; todo=1 ;; esac ;;
+    *) noex="$noex $k"; todo=1 ;; esac
+  done
+  [ "${1:-}" = quiet ] && [ "$todo" -eq 0 ] && return 0
+  say "🔐 設定ファイルの項目（値は出しません。種類は、見本の印か、名前と値の形から見当をつけたものです）"
+  [ -n "$s" ] && say "  共有（みんな同じ値。見本に値ごと入れると、メンバーは何もしなくてよい）:$s"
+  [ -n "$l" ] && say "  パソコンごと（各自の AI が、そのパソコンに合わせて決める）:$l"
+  [ -n "$x" ] && say "  秘密（リーダーが個別に渡す。env handout で渡す文を作る）:$x"
+  [ -n "$u" ] && say "  わからない（リーダーに確かめる。決まるまでは秘密として扱う）:$u"
+  if [ -z "$ex" ]; then say "  見本（.env.example）: まだありません"
+  else
+    [ -n "$noex" ] && say "  見本 $ex にない項目:$noex"
+    [ -n "$nomark" ] && say "  見本 $ex で、種類の印がない項目:$nomark"
+  fi
+  if [ "$todo" -eq 1 ]; then
+    say "→ リーダーに種類を確かめてから、見本を作る・直します: env example [--share 名前,…] [--local 名前,…] [--secret 名前,…]"
+    say "  （指定しない項目は、上の見当のとおり。わからない項目は秘密になります。共有の値は見本に入り、Git に入ります）"
+  fi
+}
+
+# 見本（.env.example）を作る・直す。共有の値を入れ、各項目に種類の印を付ける
+cmd_env_example() {
+  local spec="" a k ex new tmp line key kind val pend="" main written="" ln
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --share) for a in $(printf '%s' "${2:-}" | tr ', ' '\n\n'); do spec="$spec"$'\n'"$a=共有"; done; shift 2 ;;
+      --local) for a in $(printf '%s' "${2:-}" | tr ', ' '\n\n'); do spec="$spec"$'\n'"$a=パソコンごと"; done; shift 2 ;;
+      --secret) for a in $(printf '%s' "${2:-}" | tr ', ' '\n\n'); do spec="$spec"$'\n'"$a=秘密"; done; shift 2 ;;
+      *) die "わからない指定です: $1（env example [--share 名前,…] [--local 名前,…] [--secret 名前,…]）" ;;
+    esac
+  done
+  ex="$(env_example_file || printf '.env.example')"
+  for a in $(printf '%s\n' "$spec" | cut -d= -f1); do
+    [[ "$a" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "設定の項目の名前ではありません: $a"
+    case " $(env_all_keys "$ex") " in *" $a "*) ;; *) die "設定ファイルにも見本にもない項目です: $a" ;; esac
+  done
+  [ -n "$(env_all_keys "$ex")" ] || die "設定ファイル（.env・.env.local など）がありません。"
+  tmp="$(new_tmp)"
+  {
+    if ! grep -q '共同作業キット: 「# kyoudou:' "$KY_ROOT/$ex" 2>/dev/null; then
+      printf '# 共同作業キット: 「# kyoudou: 共有」はそのまま使う値、「パソコンごと」は各自の AI が決める値、「秘密」はリーダーから受け取る値です。\n'
+      printf '# 各自のパソコンの設定ファイルは kyoudou env init で作ります（Git には入れません）。\n'
+      [ -f "$KY_ROOT/$ex" ] && printf '\n'
+    fi
+    if [ -f "$KY_ROOT/$ex" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^#[[:space:]]*kyoudou: ]]; then continue; fi
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+          key="${BASH_REMATCH[2]}"; kind="$(env_kind "$key" "$spec" "$KY_ROOT/$ex")"
+          [ "$kind" = "不明" ] && kind="秘密"
+          printf '# kyoudou: %s\n' "$kind"
+          if [ "$kind" = "共有" ] && ln="$(env_value_line "$key")"; then printf '%s=%s\n' "$key" "${ln#*=}"; else printf '%s\n' "$line"; fi
+          written="$written $key"
+          continue
+        fi
+        printf '%s\n' "$line"
+      done < "$KY_ROOT/$ex"
+    fi
+    for key in $(env_local_keys); do
+      case " $written " in *" $key "*) continue ;; esac
+      kind="$(env_kind "$key" "$spec" "$KY_ROOT/$ex")"; [ "$kind" = "不明" ] && kind="秘密"
+      printf '\n# kyoudou: %s\n' "$kind"
+      if [ "$kind" = "共有" ] && ln="$(env_value_line "$key")"; then printf '%s=%s\n' "$key" "${ln#*=}"; else printf '%s=\n' "$key"; fi
+    done
+  } > "$tmp"
+  check_secret_text "$tmp"
+  mv "$tmp" "$KY_ROOT/$ex"
+  say "📝 設定ファイルの見本 $ex を作り直しました（値は画面に出しません）。"
+  env_overview | sed -n '2,5p'
+  main="$(ky_main)"
+  if [ "$(ky_branch)" = "$main" ]; then
+    load_me
+    if is_leader "$ME"; then
+      ensure_identity
+      git add -- "$ex" && git commit -q -m "設定ファイルの見本を更新（共有の値と、項目の種類）" -- "$ex" && git push -q origin "$main" \
+        && say "💾 $ex を $main にコミットして、GitHub にプッシュしました。メンバーは env init で、このパソコンの設定ファイルを作れます。" \
+        || warn "$ex をコミット・プッシュできませんでした。"
+    else
+      warn "$main にコミットできるのはリーダーだけです。作業カードのブランチで save してください。"
+    fi
+  else
+    say "   save でコミットしてください（プルリクエストで main に入ると、メンバーが env init で使えます）。"
+  fi
+}
+
+# メンバー向け: 見本から、このパソコンの設定ファイルを作る・足りない項目を足す（今ある値は変えない）
+cmd_env_init() {
+  local ex target t k kind line have add="" loc="" sec="" unk="" pasted=0 new=0
+  ex="$(env_example_file)" || die "設定ファイルの見本（.env.example など）がありません。リーダーに、AI で env example を実行してもらってください。"
+  target="$(env_local_target)"; t="$KY_ROOT/$target"
+  (cd "$KY_ROOT" && git check-ignore -q -- "$target") || die "$target が Git に入る状態です。先に .gitignore に $target を足してください（値が GitHub に載らないように）。"
+  have=" $(env_local_keys) "
+  [ -f "$t" ] || { : > "$t"; new=1; }
+  [ -s "$t" ] && [ -n "$(tail -c 1 "$t")" ] && printf '\n' >> "$t"
+  while IFS="$(printf '\t')" read -r k kind; do
+    [ -n "$k" ] || continue
+    case "$have" in *" $k "*) continue ;; esac
+    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=" "$KY_ROOT/$ex" | tail -n 1 | tr -d '\r')"
+    case "$kind" in
+      共有) printf '%s\n' "$line" >> "$t"; add="$add $k" ;;
+      パソコンごと) printf '%s=\n' "$k" >> "$t"; loc="$loc $k" ;;
+      秘密) sec="$sec $k" ;;
+      *) printf '%s\n' "$line" >> "$t"; unk="$unk $k" ;;
+    esac
+  done <<EOF
+$(env_marks "$KY_ROOT/$ex")
+EOF
+  if [ -n "$sec" ] && ! grep -q 'リーダーから届いた秘密の値' "$t"; then
+    printf '# ↓ リーダーから届いた秘密の値を、この下に貼り付けます（このファイルは Git に入りません）\n' >> "$t"
+  fi
+  if [ "$new" = 1 ]; then say "✅ このパソコンの設定ファイル $target を、見本 $ex から作りました（値は画面に出しません）。"
+  elif [ -n "$add$loc$unk" ]; then say "✅ このパソコンの設定ファイル $target に、見本 $ex から足りない項目を足しました（値は画面に出しません）。"
+  else say "✅ このパソコンの設定ファイル $target を、見本 $ex と比べました（値は画面に出しません）。"; fi
+  [ -n "$add" ] && say "  共有の値を、見本から入れました:$add"
+  [ -n "$loc" ] && say "  パソコンごとの項目（値は空）:$loc → AI が、このパソコンに合わせて決めて書きます（書く前にユーザーに見せます）"
+  [ -n "$sec" ] && say "  秘密の項目:$sec → 要るときだけ、リーダーから受け取ります。届いた文は、メモ帳などで $target を開いて、いちばん下に貼り付けてください（AI との会話に貼る必要はありません）"
+  [ -n "$unk" ] && say "  見本に種類の印がない項目:$unk → 値はリーダーに聞いてください"
+  [ -z "$add$loc$sec$unk" ] && say "  足りない項目はありませんでした。"
+  return 0
+}
+
+# リーダー向け: 秘密の値をメンバーに渡す文を、共有されないファイルに書く（画面には出さない）
+cmd_env_handout() {
+  local ex keys="" k ln out miss="" n=0
+  ex="$(env_example_file || true)"
+  if [ $# -gt 0 ]; then keys="$(printf '%s ' "$@" | tr ',' ' ')"
+  elif [ -n "$ex" ]; then keys="$(env_marks "$KY_ROOT/$ex" | awk -F '\t' '$2 == "秘密" { print $1 }' | tr '\n' ' ')"; fi
+  [ -n "${keys// /}" ] || die "渡す秘密の項目がありません（見本で「秘密」の印が付いた項目か、名前を指定します: env handout 名前 …）。"
+  mkdir -p "$KY_TMP"; out="$KY_TMP/メンバーに渡す設定.txt"
+  {
+    printf '# %s の設定（秘密の値）。各自の %s のいちばん下に貼り付けます。ほかの人には見せないでください。\n' "$(cfg project_name "$NAME")" "$(env_local_target)"
+    for k in $keys; do
+      if ln="$(env_value_line "$k")"; then printf '%s=%s\n' "$k" "${ln#*=}"; n=$((n + 1)); else miss="$miss $k"; fi
+    done
+  } > "$out"
+  [ "$n" -gt 0 ] || { rm -f "$out"; die "このパソコンの設定ファイルに、渡す値がありません:$miss"; }
+  say "📄 メンバーに渡す設定（秘密の値 $n 個）を、このファイルに書きました（Git には入りません。値は画面に出しません）:"
+  say "   $(disp_path "$out")"
+  [ -n "$miss" ] && say "   このパソコンにも値がない項目:$miss"
+  say "   リーダーがこのファイルを開いて、中身をメンバーに個別に送ります（個別のトーク・DM など。グループ・GitHub・作業カードには書かない）。"
+  say "   送り終えたら、このファイルを消してください（AI に「渡す設定のファイルを消してください」と頼めます）。"
+}
+
+cmd_env() {
+  local sub="${1:-list}"; [ $# -gt 0 ] && shift
+  cd "$KY_ROOT" || die "リポジトリのフォルダに移れませんでした。"
+  case "$sub" in
+    list) env_overview ;;
+    example) cmd_env_example "$@" ;;
+    init) cmd_env_init "$@" ;;
+    handout) cmd_env_handout "$@" ;;
+    *) die "env list・env example・env init・env handout のどれかを使ってください。" ;;
+  esac
+}
+
+# 作業ツリーの中身の印（コミットしていない変更も含む。.gitignore で外したものは含まない）。
+# 確認（check）を実行したときの中身と、プルリクエストを出すときの中身が同じかを比べるのに使う
+work_tree_id() {
+  local idx gd; gd="$(git rev-parse --git-dir)"; idx="$(new_tmp)"
+  cp "$gd/index" "$idx" 2>/dev/null || :
+  GIT_INDEX_FILE="$idx" git add -A >/dev/null 2>&1 && GIT_INDEX_FILE="$idx" git write-tree 2>/dev/null | tr -d '\r'
+  rm -f "$idx"
+}
+
+# プルリクエストを出す前の確認（リーダーが setup --check で決めたコマンド）を、このパソコンで実行する
+cmd_check() {
+  local ck tid rc=0
+  ck="$(cfg check_command "")"
+  if [ -z "$ck" ]; then
+    say "このリポジトリでは、プルリクエストを出す前の確認のコマンドが、まだ決まっていません（リーダーが setup --check \"コマンド\" で決めます）。"
+    return 0
+  fi
+  cd "$KY_ROOT" || die "リポジトリのフォルダに移れませんでした。"
+  tid="$(work_tree_id)"
+  say "🧪 確認のコマンドを実行します: $ck"
+  bash -c "$ck" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$(ky_state)/check-ok"
+    die "確認が通りませんでした（$ck ／ 終了コード $rc）。直してから、もう一度 check を実行してください。"
+  fi
+  [ -n "$tid" ] && printf '%s' "$tid" > "$(ky_state)/check-ok"
+  say "✅ 確認が通りました: $ck"
+  say "   このあと中身を変えなければ、save でコミットして、send でプルリクエストを出せます。"
+}
+
+# GitHub からのメール。off（既定）: キットが書き込んだあと、自分の購読を外す。on: 外さない
+cmd_mail() {
+  local m="${1:-status}" q ids sd
+  case "$m" in on|off|status) ;; *) die "mail on（GitHub からのメールを受け取る）か mail off（減らす。既定）を指定してください。" ;; esac
+  need_gh; load_me
+  sd="$(ky_state)"
+  if [ "$m" = "on" ]; then
+    printf 'on' > "$sd/mail"
+    say "📬 このリポジトリで、GitHub からのメールを受け取る設定にしました（このパソコンだけ）。"
+    # 自分が担当の開いているカードと、自分の開いているプルリクエストの購読を戻す
+    q='query($q1:String!,$q2:String!){a:search(query:$q1,type:ISSUE,first:100){nodes{... on Issue{id}}} b:search(query:$q2,type:ISSUE,first:100){nodes{... on PullRequest{id}}}}'
+    ids="$(gh api graphql -f query="$q" -f q1="repo:$REPO is:open is:issue assignee:$ME" -f q2="repo:$REPO is:open is:pr author:$ME" \
+      --jq '[.data.a.nodes[].id, .data.b.nodes[].id] | .[] | select(. != null)' 2>/dev/null | tr -d '\r')" || ids=""
+    local id n=0 out
+    for id in $ids; do
+      out="$(gh api graphql -f query='mutation($id:ID!){updateSubscription(input:{subscribableId:$id,state:SUBSCRIBED}){subscribable{viewerSubscription}}}' -f id="$id" 2>&1)" && n=$((n + 1)) && continue
+      case "$out" in *INSUFFICIENT_SCOPES*|*notifications*) warn "購読を戻すには、gh に「通知」の権限が要ります: gh auth refresh -h github.com -s notifications"; break ;; esac
+    done
+    [ "$n" -gt 0 ] && say "   自分が担当の開いているカードと、自分のプルリクエスト（$n 件）の購読を戻しました。"
+    say "   すべての書き込みをメールで受け取りたいときは、GitHub でリポジトリを開き、右上の「Watch」→「All Activity」を選んでください。"
+    return 0
+  fi
+  if [ "$m" = "off" ]; then
+    rm -f "$sd/mail" "$sd/quiet-sweep" "$sd/quiet-noscope"
+    say "📭 このリポジトリで、GitHub からのメールを減らす設定にしました（既定）。"
+    say "   キットが書き込んだあとは、自分の購読を外します。キットのお知らせは、AI とボードに届きます。"
+    quiet_sweep
+  fi
+  if [ "$(mail_mode)" = "on" ]; then
+    say "📬 GitHub からのメール: 受け取る（mail off で減らせます）"
+  else
+    say "📭 GitHub からのメール: 減らす（既定。mail on で受け取れます）"
+    if has_notify_scope; then
+      say "   gh の「通知」の権限: あり（キットが購読を外せます）"
+    else
+      say "   gh の「通知」の権限: なし → 一度だけ gh auth refresh -h github.com -s notifications を実行してください（ブラウザで承認します）。足すまでは、メールは減りません。"
+    fi
+  fi
+}
+
+cmd_doctor() {
+  local bad=0 v
+  _ok() { say "✅ $1"; }
+  _ng() { say "⚠ $1"; bad=1; }
+  if command -v git >/dev/null 2>&1; then _ok "git: $(git --version | tr -d '\r')"; else _ng "git がありません → Git をインストールしてください"; fi
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then _ok "リポジトリの中にいます: $(disp_path "$KY_ROOT")"; else _ng "Git のリポジトリの中ではありません"; fi
+  if v="$(ky_repo 2>/dev/null)"; then _ok "GitHub のリポジトリ: $v"; else _ng "GitHub とつながっていません（origin が未設定）"; fi
+  if command -v gh >/dev/null 2>&1; then
+    _ok "GitHub CLI（gh）: $(gh --version | head -n 1 | tr -d '\r')"
+    if gh auth status >/dev/null 2>&1; then
+      _ok "GitHub にログイン済み: @$(gh api user --jq .login 2>/dev/null | tr -d '\r')"
+    else
+      _ng "GitHub に未ログイン → ターミナルで gh auth login を実行してください"
+    fi
+  else
+    _ng "GitHub CLI（gh）がありません → https://cli.github.com/ からインストールしてください"
+  fi
+  if [ -n "$(cfg leader "")" ]; then _ok "リーダー: @$(cfg leader "") ／ 表示名: $(cfg project_name "?")"; else _ng "リーダーが未設定 → リーダーが setup を実行してください"; fi
+  if [ "$(cfg auto_merge off)" = "adopted" ] && [ ! -f "$KY_ROOT/.github/workflows/kyoudou-auto-merge.yml" ]; then
+    _ng "自動マージがオンですが、仕組み（.github/workflows/kyoudou-auto-merge.yml）がありません → キットを最新版に更新してください"
+  else
+    _ok "自動マージ: $(auto_merge_text)"
+  fi
+  if [ -n "$(git config user.name 2>/dev/null)" ]; then _ok "コミットに使う名前: $(git config user.name)"; else say "・コミットに使う名前は、最初のコミットのときに自動で設定します"; fi
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local pk pt
+    while IFS="$(printf '\t')" read -r pk pt; do
+      case "$pk" in ng) _ng "$pt" ;; info) say "・$pt" ;; ok) _ok "$pt" ;; esac
+    done <<EOF
+$(prep_items 2>/dev/null)
+EOF
+    [ -n "$(cfg check_command "")" ] && say "・プルリクエストを出す前の確認: $(cfg check_command "")（check で実行します）"
+  fi
+  if command -v gh >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ "$(mail_mode)" = "on" ]; then
+      say "・GitHub からのメール: 受け取る（mail off で減らせます）"
+    elif has_notify_scope; then
+      _ok "GitHub からのメール: 減らす（既定。mail on で受け取れます）"
+    else
+      say "・GitHub からのメールを減らすには、一度だけ gh auth refresh -h github.com -s notifications を実行してください（ブラウザで承認します）"
+    fi
+  fi
+  say "・ブランチ: $(ky_branch)"
+  say "・共同作業キット: $KY_VERSION$(v="$(kv_get date "$KY_VERSION_FILE")"; [ -n "$v" ] && printf '（%s）' "$v")"
+  if command -v gh >/dev/null 2>&1 && REPO="$(ky_repo 2>/dev/null)"; then
+    OWNER="${REPO%%/*}"; NAME="${REPO#*/}"
+    local ku; ku="$(kit_update_text 2>/dev/null)"
+    [ -n "$ku" ] && say "$ku"
+  fi
+  [ "$bad" -eq 0 ] && say "すべて準備できています。" || say "⚠ の項目を直すと使えるようになります。"
+}
+
+cmd_whoami() {
+  need_gh; load_me
+  if is_leader "$ME"; then say "@$ME（リーダー）"; else say "@$ME（メンバー）／ リーダー: @$(cfg leader "未設定")"; fi
+}
+
+# ---------------------------------------------------------------------
+# Claude Code の hooks
+# ---------------------------------------------------------------------
+cmd_hook() {
+  case "${1:-}" in
+    session-start) hook_session_start ;;
+    stop) hook_stop ;;
+    prompt) hook_inbox prompt ;;
+    tool) hook_inbox tool ;;
+    *) exit 0 ;;
+  esac
+}
+
+hook_session_start() {
+  [ -n "${CLAUDE_ENV_FILE:-}" ] && printf 'export KY_TOOL="Claude Code"\n' >> "$CLAUDE_ENV_FILE" 2>/dev/null
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
+  say "【共同作業キット】このリポジトリは、複数のメンバーがそれぞれ AI と対話しながら開発しています。「共同作業のルール」（CLAUDE.md で読み込まれています）に従ってください。"
+  # このパソコンでの準備（部品・設定ファイル）。手元のファイルを見るだけなので、GitHub につながらなくても出す
+  local prep; prep="$(prep_notes 2>/dev/null)"
+  if [ -n "$prep" ]; then
+    say "$prep"
+    say "→ ユーザーが作業を頼んだら、先にこの準備のことを伝え、了承を得てから直してください（共同作業のルールの「リポジトリの準備」）。"
+  fi
+  if ! command -v gh >/dev/null 2>&1; then
+    say "GitHub CLI（gh）が見つからないため、ほかのメンバーの状況を読み込めませんでした。ユーザーに gh のインストールを案内してください。"
+    exit 0
+  fi
+  if ! gh auth status >/dev/null 2>&1; then
+    say "GitHub に未ログインのため、ほかのメンバーの状況を読み込めませんでした。ユーザーに、ターミナルで『gh auth login』を実行してログインするよう案内してください。"
+    exit 0
+  fi
+  REPO="$(ky_repo 2>/dev/null)" || exit 0
+  OWNER="${REPO%%/*}"; NAME="${REPO#*/}"
+  say "以下は、このセッションを始めた時点のメンバーの作業状況です。ユーザーが新しく何かを作りたい・直したいと言ったら、コードを書く前に、下の作業と重ならないか確かめてください。"
+  say ""
+  status_text status 2>/dev/null || say "（メンバーの作業状況を取得できませんでした。オフラインの可能性があります。必要になったら status を実行してください）"
+  local text ku
+  ku="$(kit_update_text 2>/dev/null)"
+  if [ -n "$ku" ]; then
+    say ""
+    say "### 🆕 共同作業キットの新しい版"
+    say "$ku"
+    say "→ このユーザーは、このリポジトリのリーダーです。会話の最初の返事で一度だけ伝えてください。更新するかどうかはリーダーが決めます（更新するときは、共同作業キットの準備のスキルの「キットを更新する」に従います）。"
+  fi
+  text="$(inbox_text 0 2>/dev/null)" || text=""
+  if [ -n "$text" ]; then
+    say ""
+    say "### 📬 前回のあとに届いたお知らせ"
+    say "$text"
+    say "$INBOX_ASK"
+  fi
+  exit 0
+}
+
+# Claude Code の hooks: 話しかけたとき（prompt）と、AI がツールを使ったあと（tool）に、新しいお知らせを AI に渡す。
+#   prompt: 1 分に 1 回まで確かめる。出力した文章が、そのまま AI に届く（UserPromptSubmit）。
+#   tool:   inbox_check_minutes 分（既定 5）に 1 回まで確かめる。JSON の additionalContext で渡す（PostToolUse）。
+hook_inbox() {
+  local kind="$1" interval sd now last text msg
+  cat >/dev/null 2>&1 || true
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
+  if [ "$kind" = "tool" ]; then
+    interval="$(cfg inbox_check_minutes 5)"; [[ "$interval" =~ ^[0-9]+$ ]] || interval=5
+    [ "$interval" -gt 0 ] || exit 0
+    interval=$((interval * 60))
+  else
+    interval=60
+  fi
+  # 重い処理の前に、間隔だけを先に確かめる
+  sd="$(ky_state)"; now="$(date +%s)"
+  last="$(cat "$sd/inbox-checked" 2>/dev/null | tr -d '\r\n')"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  [ $((now - last)) -ge "$interval" ] || exit 0
+  command -v gh >/dev/null 2>&1 || exit 0
+  # 自分の GitHub ユーザー名は、前に確かめたものを 1 日のあいだ使う（hooks のたびに問い合わせないため）
+  # （ファイルの更新時刻: GNU の date -r、だめなら macOS の stat -f %m）
+  if [ -f "$sd/me" ] && [ $((now - $(date -r "$sd/me" +%s 2>/dev/null || stat -f %m "$sd/me" 2>/dev/null || echo 0))) -lt 86400 ]; then
+    ME="$(tr -d '\r\n' < "$sd/me")"
+  fi
+  REPO="$(ky_repo 2>/dev/null)" || exit 0
+  OWNER="${REPO%%/*}"; NAME="${REPO#*/}"
+  text="$(inbox_text "$interval" 2>/dev/null)" || exit 0
+  [ -n "$text" ] || exit 0
+  msg="【共同作業キット】ほかのメンバーやリーダーから、新しいお知らせが届きました。
+$text
+$INBOX_ASK"
+  if [ "$kind" = "tool" ]; then
+    printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' "$(json_esc "$msg")"
+  else
+    printf '%s\n' "$msg"
+  fi
+  exit 0
+}
+
+# JSON の文字列の中身として使えるようにする（改行は \n に）
+json_esc() {
+  printf '%s' "$1" | tr -d '\r' | awk 'BEGIN { ORS = "" } {
+    gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t")
+    if (NR > 1) printf "\\n"
+    print
+  }'
+}
+
+hook_stop() {
+  local input b n sd now last rem lastc interval mins changed=0
+  input="$(cat 2>/dev/null || true)"
+  case "$input" in *'"stop_hook_active":true'*|*'"stop_hook_active": true'*) exit 0 ;; esac
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
+  b="$(ky_branch)"; n="$(ky_card_of_branch "$b")"
+  [ -n "$n" ] || exit 0
+  sd="$(ky_state)"; now="$(date +%s)"
+  mins="$(cfg log_reminder_minutes 30)"; [[ "$mins" =~ ^[0-9]+$ ]] || mins=30
+  [ "$mins" -gt 0 ] || exit 0
+  interval=$((mins * 60))
+  last="$(cat "$sd/lastlog-$n" 2>/dev/null | tr -d '\r\n')"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  rem="$(cat "$sd/remind-$n" 2>/dev/null | tr -d '\r\n')"; [[ "$rem" =~ ^[0-9]+$ ]] || rem=0
+  lastc="$(cat "$sd/lastlog-commit-$n" 2>/dev/null | tr -d '\r\n')"
+  is_dirty && changed=1
+  [ "$(git rev-parse HEAD 2>/dev/null)" != "$lastc" ] && changed=1
+  [ "$changed" -eq 1 ] || exit 0
+  [ $((now - last)) -ge "$interval" ] || exit 0
+  [ $((now - rem)) -ge "$interval" ] || exit 0
+  printf '%s\n' "$now" > "$sd/remind-$n"
+  printf '{"decision":"block","reason":"%s"}\n' "【共同作業キット】作業カード #$n の作業記録（AIとの対話の要約）が ${mins} 分以上更新されていません。終える前に、ここまでの内容を要約して記録してください: bash .kyoudou/bin/kyoudou log $n --file - （見出しは「やったこと／決めたこと／次にやること／相談したいこと」）。記録するほどの変更でなければ、記録せずに終えて構いません。"
+  exit 0
+}
+
+# ---------------------------------------------------------------------
+# 使い方
+# ---------------------------------------------------------------------
+cmd_help() {
+  cat <<'EOF'
+共同作業キット（kyoudou）の使い方
+  Git Bash・Mac・Linux:  bash .kyoudou/bin/kyoudou <コマンド>
+  Windows の PowerShell: .kyoudou\kyoudou.cmd <コマンド>
+
+■ みんなの状況
+  status                               メンバーの作業状況（進行中の作業カード・作業範囲の重なり・最近のマージ）
+  inbox [--peek]                       お知らせ箱: 前回から届いた、自分に関係するお知らせ
+                                       （ふだんのコマンドの最後にも、新しいお知らせがあれば表示する）
+  notice 番号 [番号…] [--about 番号] --file 文章.md
+                                       その作業カードの担当者（と、その AI）に知らせる
+  board                                共同作業ボード（画面）を最新にして開く
+  card show [番号]                     作業カードの中身と記録を読む
+
+■ 会議メモ（決まったこと・次までにやること）
+  meeting new --title 名前 [--date 2026-12-16] [--attendees "a,b"] --file 本文.md
+                                       会議メモを記録する（見出し: ### 議題 / ### 話したこと /
+                                       ### 決まったこと / ### 次までにやること）
+  meeting list / meeting show 番号     会議メモの一覧・中身（やることに番号が付く）
+  meeting edit 番号 [--title] [--date] [--attendees] [--file]   会議メモを直す
+  meeting task 番号 やることの番号 [--areas …] [--files …]
+                                       やることを作業カードにする（会議に参加したリーダーが作ると採用から）
+
+■ 自分の作業
+  card new --title 題名 --areas "画面,機能" --files "src/a/**,src/b.js" [--due 2026-12-20] --file 本文.md
+                                       作業カード（Issue）を作り、ブランチに移る
+  card edit [番号] [--title] [--areas] [--files] [--due 日付|なし] [--reason 理由] [--file]   作業カードの範囲や内容を直す（作業範囲を広げるときは --reason）
+  start 番号                           その作業カードのブランチ（card-番号）に移る
+  save -m "何をしたか"                 変更をコミットする
+  log [番号] --file 記録.md            作業記録（AIとの対話の要約）を作業カードに残す
+  sync                                 main の最新を受け取る（コンフリクトがあれば知らせる）
+  sync --abort                         受け取りをやめて元に戻す
+  send --file 説明.md                  GitHub にプッシュして、プルリクエストを出す
+                                       （--draft で下書きとして出す／--ready で下書きを解除する）
+  check                                プルリクエストを出す前の確認（リーダーが決めたコマンド）を実行する
+  env init                             見本（.env.example）から、このパソコンの設定ファイルを作る・足りない項目を足す
+  review [番号] [--diff]               プルリクエストの中身を見る（共同作業キットのものは review --kit プルリクエストの番号）
+
+■ リーダー
+  decide 番号 adopt|hold|decline [--file 理由.md]     採用・保留・見送り
+  decide 番号 combine --into 番号 [--file 理由.md]    ほかのカードに統合
+  merge 番号                           プルリクエストを main にマージする
+  merge --kit [番号]                   共同作業キットの更新・設定のプルリクエストを main にマージする（作業カードなし）
+  card workers [番号] [--add ユーザー名] [--remove ユーザー名] [--join]
+                                       作業カードの作業者（いっしょに作業する人）。save のコミットに Co-authored-by で入る
+  member add ユーザー名 / member list  メンバーの招待・一覧
+  member leader ユーザー名[,ユーザー名]  リーダーを変える（いまのリーダーか管理者だけ。main の設定を GitHub の上で直す）
+  setup [--name 表示名] [--leader ユーザー名]         最初の設定
+  setup --auto-merge adopted|off [--auto-merge-check "コマンド"]
+                                       採用したカードのプルリクエストを、自動でマージするかどうか
+  setup --icon 画像の場所|none         共同作業ボードに出す、リポジトリのアイコン（空なら、よくある場所から探す）
+  setup --check "コマンド"|none        プルリクエストを出す前の確認（例: npm run test:all）。決めると send の前に check が要る
+  env list                             設定ファイルの項目の種類（共有・パソコンごと・秘密）の見当と、見本の状態
+  env example [--share 名前,…] [--local 名前,…] [--secret 名前,…]
+                                       見本を作る・直す（共有の値を入れ、種類の印を付ける）
+  env handout [名前…]                  秘密の値をメンバーに渡す文を、共有されないファイルに書く
+
+■ その他
+  doctor   準備ができているか点検する      whoami   自分の GitHub ユーザー名と役割
+  mail [on|off]  GitHub からのメール（既定は off: キットが書き込んだあと、自分の購読を外して減らす）
+  version  キットの版
+
+長い文章は --file で渡します。下書きは .kyoudou/tmp/ に置くと共有されません。
+bash では --file - とヒアドキュメント（<<'EOF' … EOF）でも渡せます。
+EOF
+}
+
+# ---------------------------------------------------------------------
+main() {
+  local c="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$c" in
+    status) cmd_status "$@" ;;
+    card)
+      local sub="${1:-}"
+      [ $# -gt 0 ] && shift
+      case "$sub" in
+        new) cmd_card_new "$@" && auto_inbox ;;
+        show) cmd_card_show "$@" ;;
+        edit) cmd_card_edit "$@" ;;
+        workers) cmd_card_workers "$@" ;;
+        list|"") cmd_status ;;
+        *) die "card new / card show / card edit / card workers のどれかを使ってください。" ;;
+      esac ;;
+    start) cmd_start "$@" && auto_inbox ;;
+    save) cmd_save "$@" && auto_inbox ;;
+    log) cmd_log "$@" && auto_inbox ;;
+    send) cmd_send "$@" && auto_inbox ;;
+    review) cmd_review "$@" ;;
+    sync) cmd_sync "$@" && auto_inbox ;;
+    inbox) cmd_inbox "$@" ;;
+    notice) cmd_notice "$@" ;;
+    decide) cmd_decide "$@" ;;
+    merge) cmd_merge "$@" ;;
+    member) cmd_member "$@" ;;
+    meeting) cmd_meeting "$@" ;;
+    board) cmd_board "$@" ;;
+    setup) cmd_setup "$@" ;;
+    doctor) cmd_doctor ;;
+    mail) cmd_mail "$@" ;;
+    check) cmd_check "$@" ;;
+    env) cmd_env "$@" ;;
+    whoami) cmd_whoami ;;
+    hook) cmd_hook "$@" ;;
+    version|--version) say "共同作業キット $KY_VERSION$(v="$(kv_get date "$KY_VERSION_FILE")"; [ -n "$v" ] && printf '（%s）' "$v")" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "わからないコマンドです: $c（help で一覧を表示）" ;;
+  esac
+}
+
+main "$@"

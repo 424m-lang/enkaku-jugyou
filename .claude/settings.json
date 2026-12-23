@@ -1,0 +1,67 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bash .kyoudou/bin/kyoudou status*)",
+      "Bash(bash .kyoudou/bin/kyoudou inbox*)",
+      "Bash(bash .kyoudou/bin/kyoudou card show*)",
+      "Bash(bash .kyoudou/bin/kyoudou meeting list*)",
+      "Bash(bash .kyoudou/bin/kyoudou meeting show*)",
+      "Bash(bash .kyoudou/bin/kyoudou review*)",
+      "Bash(bash .kyoudou/bin/kyoudou board*)",
+      "Bash(bash .kyoudou/bin/kyoudou doctor*)",
+      "Bash(bash .kyoudou/bin/kyoudou whoami*)",
+      "Bash(bash .kyoudou/bin/kyoudou help*)",
+      "Bash(bash .kyoudou/bin/kyoudou start *)",
+      "Bash(bash .kyoudou/bin/kyoudou save *)",
+      "Bash(bash .kyoudou/bin/kyoudou sync*)",
+      "Bash(bash .kyoudou/bin/kyoudou log *)",
+      "Bash(bash .kyoudou/bin/kyoudou member list*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.kyoudou/bin/kyoudou\" hook session-start",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.kyoudou/bin/kyoudou\" hook stop",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.kyoudou/bin/kyoudou\" hook prompt",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.kyoudou/bin/kyoudou\" hook tool",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

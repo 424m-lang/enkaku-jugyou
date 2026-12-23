@@ -1,0 +1,284 @@
+# ======================================================================
+#  共同作業キット: 自動マージ（auto merge）
+#
+#  リーダーが採用した作業カードのプルリクエストを、条件がそろったら
+#  自動で main にマージする。条件は次のすべて:
+#    - main にある .kyoudou/config が auto_merge=adopted（off なら何もしないで終わる）
+#    - 作業カードが開いていて、「採用」のラベルが付いている
+#    - プルリクエストが下書き（draft）ではない
+#    - main とコンフリクトがない
+#    - 作業カードの作業範囲（予定のファイル）の外のファイルを変えていない
+#      （外の変更は、リーダーが確かめてからマージする。作業範囲を直せば、自動でもう一度確かめる）
+#    - auto_merge_check のコマンドが通る（空なら確認しない）
+#  マージできなかったとき（コンフリクト・作業範囲の外の変更・確認の失敗）は、作業カードにお知らせを書く（同じものは 1 回だけ）。
+#
+#  動くとき: プルリクエストが出た・更新された・下書きでなくなったとき／作業カードに「採用」のラベルが付いたとき／
+#            Actions の画面から手で動かしたとき・kyoudou card edit で作業範囲を直したとき（開いているプルリクエストを全部確かめる）
+#
+#  設定は、いつも main の .kyoudou/config から読む（プルリクエストの中で書き換えても効かない）。
+#  このファイルは共同作業キットが導入する。直すときはキットの側を直して、キットを更新してください。
+# ======================================================================
+name: 自動マージ（共同作業キット）
+run-name: >-
+  自動マージ：${{ github.event_name == 'issues' && github.event.label.name == '採用' && format('作業カード #{0} が採用された', github.event.issue.number) || github.event_name == 'issues' && format('#{0} に「{1}」のラベルが付いた（確かめない）', github.event.issue.number, github.event.label.name) || github.event_name == 'pull_request' && format('プルリクエスト #{0}', github.event.pull_request.number) || '開いているプルリクエストを全部確かめる' }}
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    name: マージできるプルリクエストを探す
+    # 作業カードのブランチ（card-番号）からのプルリクエストと、「採用」のラベルが付いたときだけ動く（ほかは動かさない）
+    if: >-
+      (github.event_name == 'pull_request' && startsWith(github.head_ref, 'card-')
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && !github.event.pull_request.draft)
+      || (github.event_name == 'issues' && github.event.label.name == '採用')
+      || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      prs: ${{ steps.find.outputs.prs }}
+      check: ${{ steps.find.outputs.check }}
+      main: ${{ steps.find.outputs.main }}
+    steps:
+      - name: 設定とプルリクエストを確かめる
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          say() { printf '%s\n' "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          conf="$(gh api "repos/$REPO/contents/.kyoudou/config?ref=$DEFAULT_BRANCH" -H 'Accept: application/vnd.github.raw' 2>/dev/null || true)"
+          get() { printf '%s\n' "$conf" | tr -d '\r' | { grep -E "^$1=" || true; } | tail -n 1 | cut -d= -f2-; }
+          mode="$(get auto_merge)"; check="$(get auto_merge_check)"; main="$(get main_branch)"; main="${main:-$DEFAULT_BRANCH}"
+          printf 'main=%s\n' "$main" >> "$GITHUB_OUTPUT"
+          printf 'check=%s\n' "$check" >> "$GITHUB_OUTPUT"
+          case "$mode" in
+            adopted|on|yes) ;;
+            *) say "自動マージはオフです（main の .kyoudou/config が auto_merge=${mode:-off}）。何もしないで終わります。"
+               echo 'prs=[]' >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          case "$EVENT" in
+            pull_request) cands="$PR_NUMBER" ;;
+            issues) cands="$(gh pr list -R "$REPO" --head "card-$ISSUE_NUMBER" --state open --json number --jq '.[].number')" ;;
+            *) cands="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
+                 --jq '.[] | select(.headRefName | test("^card-[0-9]+$")) | .number')" ;;
+          esac
+          ok=()
+          for pr in $cands; do
+            read -r st draft head base cross <<< "$(gh pr view "$pr" -R "$REPO" --json state,isDraft,headRefName,baseRefName,isCrossRepository \
+              --jq '[.state, (.isDraft | tostring), .headRefName, .baseRefName, (.isCrossRepository | tostring)] | join(" ")')"
+            n="${head#card-}"; why=""
+            if [ "$st" != "OPEN" ]; then why="閉じています"
+            elif [ "$draft" = "true" ]; then why="下書きです"
+            elif [ "$cross" = "true" ]; then why="ほかのリポジトリからの依頼です"
+            elif ! [[ "$head" =~ ^card-[0-9]+$ ]]; then why="作業カードのブランチ（card-番号）からではありません"
+            elif [ "$base" != "$main" ]; then why="$main あてではありません"
+            else
+              card="$(gh issue view "$n" -R "$REPO" --json state,labels --jq '.state + " ," + ([.labels[].name] | join(",")) + ","' 2>/dev/null || echo "MISSING")"
+              case "$card" in
+                "OPEN "*",作業カード,"*) case "$card" in *",採用,"*) ;; *) why="作業カード #$n はまだ採用されていません（採用されたら、もう一度確かめます）" ;; esac ;;
+                MISSING) why="作業カード #$n が見つかりません" ;;
+                *) why="作業カード #$n が閉じています" ;;
+              esac
+            fi
+            if [ -n "$why" ]; then say "- プルリクエスト #$pr: 見送り（$why）"; else say "- プルリクエスト #$pr: 確かめてマージします（作業カード #$n）"; ok+=("$pr"); fi
+          done
+          [ -n "$cands" ] || say "確かめるプルリクエストはありませんでした。"
+          printf 'prs=%s\n' "$(jq -cn '$ARGS.positional | map(tonumber)' --args ${ok[@]+"${ok[@]}"})" >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: 確かめてマージする
+    needs: find
+    if: needs.find.outputs.prs != '' && needs.find.outputs.prs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pr: ${{ fromJSON(needs.find.outputs.prs) }}
+    concurrency:
+      group: kyoudou-auto-merge-${{ matrix.pr }}
+      cancel-in-progress: false
+    steps:
+      - name: コンフリクトがないかを確かめる
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ matrix.pr }}
+        run: |
+          set -euo pipefail
+          m="UNKNOWN"
+          for i in $(seq 1 12); do
+            m="$(gh pr view "$PR" -R "$REPO" --json mergeable --jq .mergeable)"
+            [ "$m" != "UNKNOWN" ] && break
+            sleep 5
+          done
+          read -r st draft sha head <<< "$(gh pr view "$PR" -R "$REPO" --json state,isDraft,headRefOid,headRefName \
+            --jq '[.state, (.isDraft | tostring), .headRefOid, .headRefName] | join(" ")')"
+          title="$(gh pr view "$PR" -R "$REPO" --json title --jq .title)"
+          {
+            printf 'sha=%s\n' "$sha"
+            printf 'n=%s\n' "${head#card-}"
+            printf 'title<<KYOUDOU_EOF\n%s\nKYOUDOU_EOF\n' "$title"
+          } >> "$GITHUB_OUTPUT"
+          # 作業カードの作業範囲（予定のファイル）の外で変えたファイル（kyoudou の scope_outside と同じ決まり）
+          plan="$(gh issue view "${head#card-}" -R "$REPO" --json body \
+            --jq '(.body // "") as $b | ([ $b | capture("<!-- kyoudou:files (?<v>[^\\n]*?) -->") | .v ] | first) // ""' 2>/dev/null || true)"
+          outside="$(gh pr view "$PR" -R "$REPO" --json files --jq '.files[].path' | KY_PLAN="$plan" awk '
+            function base(p,   k) {
+              gsub(/\\/, "/", p); sub(/^[ \t]+/, "", p); sub(/[ \t]+$/, "", p); sub(/^\.\//, "", p)
+              k = index(p, "*"); if (k) p = substr(p, 1, k - 1)
+              sub(/\/+$/, "", p); return tolower(p)
+            }
+            BEGIN {
+              n = split(ENVIRON["KY_PLAN"], a, "|"); m = 0; all = 0
+              for (i = 1; i <= n; i++) {
+                t = a[i]; gsub(/^[ \t]+|[ \t]+$/, "", t); if (t == "") continue
+                b = base(t); if (b == "") all = 1; else B[++m] = b
+              }
+            }
+            {
+              f = $0; sub(/\r$/, "", f); if (f == "" || all) next
+              lf = tolower(f); ok = 0
+              for (i = 1; i <= m; i++) if (lf == B[i] || index(lf, B[i] "/") == 1) { ok = 1; break }
+              if (!ok) print f
+            }')"
+          printf 'outside<<KYOUDOU_EOF\n%s\nKYOUDOU_EOF\n' "$outside" >> "$GITHUB_OUTPUT"
+          if [ "$st" != "OPEN" ] || [ "$draft" = "true" ]; then r="skip"
+          elif [ "$m" = "CONFLICTING" ]; then r="conflict"
+          elif [ -n "$outside" ]; then r="scope"
+          elif [ "$m" = "MERGEABLE" ]; then r="ok"
+          else r="unknown"; fi
+          echo "result=$r" >> "$GITHUB_OUTPUT"
+          echo "プルリクエスト #$PR: $r（mergeable=$m）"
+
+      - name: マージしたあとの形を取り出す
+        if: steps.pr.outputs.result == 'ok' && needs.find.outputs.check != ''
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ matrix.pr }}/merge
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: 取り出した形が、最新の変更のものかを確かめる
+        id: verify
+        if: steps.pr.outputs.result == 'ok' && needs.find.outputs.check != ''
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          # マージしたあとの形（merge commit）の 2 つめの親が、プルリクエストの最新の変更であること
+          if [ "$(git rev-parse HEAD^2)" = "$HEAD_SHA" ]; then echo "fresh=true" >> "$GITHUB_OUTPUT"
+          else echo "fresh=false" >> "$GITHUB_OUTPUT"; echo "プルリクエストに新しい変更が届いたので、次の確認に任せます。"; fi
+
+      - name: 確認のコマンドを流す（auto_merge_check）
+        id: check
+        if: steps.verify.outputs.fresh == 'true'
+        continue-on-error: true
+        env:
+          KYOUDOU_CHECK: ${{ needs.find.outputs.check }}
+        run: |
+          echo "確認のコマンド: $KYOUDOU_CHECK"
+          bash -c "$KYOUDOU_CHECK"
+
+      - name: main にマージする（マージできないときは、作業カードにお知らせを書く）
+        if: always() && steps.pr.outputs.result != '' && steps.pr.outputs.result != 'skip'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ matrix.pr }}
+          N: ${{ steps.pr.outputs.n }}
+          SHA: ${{ steps.pr.outputs.sha }}
+          TITLE: ${{ steps.pr.outputs.title }}
+          RESULT: ${{ steps.pr.outputs.result }}
+          OUTSIDE: ${{ steps.pr.outputs.outside }}
+          HAS_CHECK: ${{ needs.find.outputs.check != '' }}
+          FRESH: ${{ steps.verify.outputs.fresh }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          MAIN: ${{ needs.find.outputs.main }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          say() { printf '%s\n' "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          # 作業カードにお知らせを書く（同じ変更・同じ理由のものは 1 回だけ）
+          notice() { # $1=理由の種類 $2=本文
+            local bodies owner tmp
+            bodies="$(gh api "repos/$REPO/issues/$N/comments" --paginate --jq '.[].body' 2>/dev/null || true)"
+            if printf '%s\n' "$bodies" | grep -qF "kyoudou:automerge $SHA $1"; then say "（同じお知らせは書き込み済みです）"; return 0; fi
+            owner="$(gh issue view "$N" -R "$REPO" --json assignees,author --jq '(.assignees[0].login // .author.login // "")')"
+            tmp="$(mktemp)"
+            {
+              printf '<!-- kyoudou:notice -->\n<!-- kyoudou:automerge %s %s -->\n#### 📣 自動マージができませんでした\n\n%s\n\n' "$SHA" "$1" "$2"
+              printf '<sub>'
+              # あて先は `@名前` の形で書く（GitHub のメールにしない。AI とボードには、この名前で届く）
+              [ -n "$owner" ] && printf 'あて先: `@%s`（作業カード #%s の担当） ・ ' "$owner" "$N"
+              printf '送り元: 自動マージ（GitHub Actions） ・ [確認の記録](%s)</sub>\n' "$RUN_URL"
+            } > "$tmp"
+            gh issue comment "$N" -R "$REPO" --body-file "$tmp" >/dev/null && say "作業カード #$N にお知らせを書きました。"
+          }
+          conflict_text="プルリクエスト #$PR は、$MAIN とコンフリクトしているため、自動でマージできませんでした。AI に「最新を受け取って（sync）、コンフリクトを解消して、送り直して（send）」と頼んでください。送り直すと、自動でもう一度確かめます。"
+          if [ "$RESULT" = "conflict" ]; then say "プルリクエスト #$PR: コンフリクトがあります。"; notice conflict "$conflict_text"; exit 0; fi
+          if [ "$RESULT" = "scope" ]; then
+            say "プルリクエスト #$PR: 作業カードの作業範囲の外の変更があるため、自動ではマージしません。"
+            cnt="$(printf '%s\n' "$OUTSIDE" | grep -c . || true)"
+            files="$(printf '%s\n' "$OUTSIDE" | head -n 30 | awk 'NF { printf "- `%s`\n", $0 }')"
+            [ "$cnt" -gt 30 ] && files="$files
+          - ほか $((cnt - 30)) 件"
+            notice scope "プルリクエスト #$PR では、作業カードの作業範囲に書かれていないところも変わっているため（ファイル $cnt 件）、自動ではマージしませんでした。
+
+          - **担当の人へ**: AI に「作業範囲を、実際の変更に合わせて直して（理由も書いて）」と頼んでください。作業範囲を直すと、自動でもう一度確かめます。
+          - **リーダーへ**: 何のための変更かを担当の人に確かめて、問題なければ手でマージしてもかまいません。
+
+          <details><summary>作業範囲の外で変えたファイル</summary>
+
+          $files
+          </details>"
+            exit 0
+          fi
+          if [ "$RESULT" != "ok" ]; then say "プルリクエスト #$PR: コンフリクトの有無を確かめられませんでした（GitHub の計算待ち）。次の確認に任せます。"; exit 0; fi
+          if [ "$HAS_CHECK" = "true" ]; then
+            if [ -z "$FRESH" ]; then say "プルリクエスト #$PR: マージしたあとの形を取り出せませんでした。マージしません。"; exit 1; fi
+            if [ "$FRESH" != "true" ]; then say "プルリクエスト #$PR: 新しい変更が届いたので、次の確認に任せます。"; exit 0; fi
+            if [ "$CHECK_OUTCOME" = "failure" ]; then
+              say "プルリクエスト #$PR: 確認のコマンドが通りませんでした。"
+              notice check "プルリクエスト #$PR は、マージする前の確認（\`auto_merge_check\`）が通らなかったため、自動でマージできませんでした。下の「確認の記録」で、どこで止まったかを見られます。AI に直してもらって送り直す（send）と、自動でもう一度確かめます。"
+              exit 0
+            fi
+            if [ "$CHECK_OUTCOME" != "success" ]; then say "プルリクエスト #$PR: 確認を最後まで流せませんでした（$CHECK_OUTCOME）。マージしません。"; exit 1; fi
+          fi
+          if gh pr merge "$PR" -R "$REPO" --squash --subject "$TITLE (#$PR)" --body "作業カード #$N（自動でマージ）" --match-head-commit "$SHA"; then
+            say "🎉 プルリクエスト #$PR を $MAIN にマージしました。"
+            # 作業カードには「マージしました」と書き込まない（GitHub 自身が、プルリクエストの作者に
+            # 「マージされた」と知らせ、カードを閉じたことも担当者に届くため。書き込むと、メールが 1 通増える）
+            # GitHub Actions がマージしたときは、プルリクエストの「Closes #番号」でカードが閉じないので、ここで閉じる
+            if [ "$(gh issue view "$N" -R "$REPO" --json state --jq .state)" = "OPEN" ]; then
+              gh issue close "$N" -R "$REPO" --reason completed >/dev/null && say "作業カード #$N を完了にしました。"
+            fi
+          else
+            m="$(gh pr view "$PR" -R "$REPO" --json mergeable --jq .mergeable 2>/dev/null || echo UNKNOWN)"
+            if [ "$m" = "CONFLICTING" ]; then notice conflict "$conflict_text"; exit 0; fi
+            say "プルリクエスト #$PR: マージできませんでした（新しい変更が届いた・ほかのマージが先に入った など）。次の確認に任せます。"
+          fi

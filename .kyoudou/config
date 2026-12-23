@@ -1,0 +1,30 @@
+# 共同作業キットの設定（リーダーが setup で書き込みます。手で直してもかまいません）
+# project_name: このリポジトリの表示名（ボードの見出しに出ます。空ならリポジトリの名前）。プロジェクトの名前ではありません
+# leader: リーダーの GitHub ユーザー名（複数ならカンマ区切り）
+# main_branch: main の名前
+# prototype_before_adopt: yes ならリーダーの採用前でも試作してよい / no なら採用まで実装しない
+# log_reminder_minutes: 作業記録をうながす間隔（分）。0 でうながさない（Claude Code のみ）
+# inbox_check_minutes: AI の作業の途中で、新しいお知らせを確かめる間隔（分）。0 で確かめない（Claude Code のみ）
+# inbox_auto: yes なら、ふだんのコマンド（status・save・log など）の最後に、新しいお知らせを表示する
+# auto_merge: off ならリーダーがマージする。adopted なら、採用した作業カードのプルリクエストを、
+#   下書きでなく・コンフリクトがなく・auto_merge_check が通ったときに、GitHub Actions が自動でマージする
+#   （切り替えは setup --auto-merge adopted|off。main にコミットされている値が使われます）
+# auto_merge_check: 自動でマージする前に流す確認のコマンド（例: npm ci && npm test）。空なら確認しないでマージする
+# check_command: メンバーがプルリクエストを出す前に、各自のパソコンで流す確認のコマンド（例: npm run test:all）。
+#   決めると、send の前に check が要る（下書きは除く）。setup --check "コマンド" で設定、none で消す
+# icon: 共同作業ボードに出す、リポジトリのアイコン（リポジトリの中の画像の場所。例: public/icons/icon-192.png）。
+#   空なら、よくある場所（public/icons/icon-192.png・icon-192.png・apple-touch-icon.png・icon.svg・favicon.svg など）から探す。none で出さない
+# project: Web 版のボードで、リポジトリをまとめるプロジェクトの名前。空なら、同じ持ち主（個人・組織）のリポジトリが 1 つのプロジェクトになる。
+#   同じ持ち主の中でプロジェクトを分けたいときに、同じプロジェクトのリポジトリどうしで同じ名前を書く（前の書き方の team= も使えます）
+project_name=遠隔授業フィードバックシステム
+leader=424m-lang
+main_branch=main
+prototype_before_adopt=yes
+log_reminder_minutes=30
+inbox_check_minutes=5
+inbox_auto=yes
+auto_merge=off
+auto_merge_check=
+check_command=
+icon=
+project=
