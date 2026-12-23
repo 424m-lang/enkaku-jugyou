@@ -26,5 +26,5 @@ inbox_auto=yes
 auto_merge=off
 auto_merge_check=
 check_command=
-icon=
+icon=client/public/icon-192.png
 project=
